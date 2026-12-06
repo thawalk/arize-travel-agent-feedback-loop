@@ -6,8 +6,11 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "anthropic==0.116.0",
+    "arize-otel>=0.14.2",
     "fastapi==0.139.0",
     "httpx==0.28.1",
+    "openinference-instrumentation>=0.1.84",
+    "openinference-semantic-conventions>=0.1.48",
     "python-dotenv==1.2.2",
     "uvicorn[standard]==0.51.0",
 ]
@@ -18,3 +21,27 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["agent"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "scripts"]
+testpaths = ["tests"]
+# anyio's plugin emits a pytest-10 deprecation warning and no test is async.
+addopts = "-p no:anyio"
+
+[tool.ruff]
+line-length = 100
+# Starter-owned files stay byte-identical to upstream 0080b11 until the baseline
+# failures are reproduced. Lint them when they are first deliberately changed.
+extend-exclude = ["agent", "scripts/generate_traffic.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["agent", "generate_traffic", "trace_probe"]
