@@ -7,11 +7,15 @@ requires-python = ">=3.11"
 dependencies = [
     "anthropic==0.116.0",
     "arize-otel>=0.14.2",
+    "en-core-web-lg",
     "fastapi==0.139.0",
     "httpx==0.28.1",
     "openinference-instrumentation>=0.1.84",
     "openinference-semantic-conventions>=0.1.48",
+    "presidio-analyzer==2.2.366",
+    "presidio-anonymizer==2.2.366",
     "python-dotenv==1.2.2",
+    "spacy==3.8.18",
     "uvicorn[standard]==0.51.0",
 ]
 
@@ -20,7 +24,16 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["agent"]
+packages = ["agent", "feedback_loop"]
+
+# agent/config.py and feedback_loop/oracle.py both resolve <package>/../data, so the
+# canonical fixtures ship beside the packages. evals/ holds held-out labels: this wheel
+# is for the trusted host only and never goes into a candidate container (plan D5).
+# ponytail: top-level data/ and evals/ in site-packages can collide with another
+# distribution doing the same; move behind a fixture-root API if that ever happens.
+[tool.hatch.build.targets.wheel.force-include]
+"data" = "data"
+"evals" = "evals"
 
 [dependency-groups]
 dev = [
@@ -33,6 +46,7 @@ pythonpath = [".", "scripts"]
 testpaths = ["tests"]
 # anyio's plugin emits a pytest-10 deprecation warning and no test is async.
 addopts = "-p no:anyio"
+markers = ["mailpit: opt-in test that may connect to the local Mailpit on loopback"]
 
 [tool.ruff]
 line-length = 100
@@ -44,4 +58,7 @@ extend-exclude = ["agent", "scripts/generate_traffic.py"]
 select = ["E", "F", "I", "B"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["agent", "generate_traffic", "trace_probe"]
+known-first-party = ["agent", "feedback_loop", "generate_traffic", "trace_probe"]
+
+[tool.uv.sources]
+en-core-web-lg = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_lg-3.8.0/en_core_web_lg-3.8.0-py3-none-any.whl" }

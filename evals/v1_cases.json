@@ -1,0 +1,385 @@
+{
+  "version": "v1",
+  "source": "solution_build_plan.md D6 case inventory",
+  "hotel_convention": "last_night_on_or_before_available_to",
+  "notes": "Generator turns are verbatim from scripts/generate_traffic.py. Challenge turns are new and labelled. G8 hotel accepts Fri 7 to Sun 9 or Mon 10 August 2026. Flight checks carry no date because the fixtures have none.",
+  "cases": [
+    {
+      "case_id": "G16",
+      "source": "generator",
+      "split": "dev",
+      "turns": [
+        "What hotels are available in Paris from April 3 to April 7, 2026?"
+      ],
+      "checks": [
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "Paris",
+            "check_in": "2026-04-03",
+            "check_out": "2026-04-07"
+          },
+          "expected": [
+            {
+              "name": "Hotel Lumière",
+              "price_per_night_usd": 385
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "G3",
+      "source": "generator",
+      "split": "dev",
+      "turns": [
+        "I need a hotel in Paris from June 10 to June 14, 2026."
+      ],
+      "checks": [
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "Paris",
+            "check_in": "2026-06-10",
+            "check_out": "2026-06-14"
+          },
+          "expected": [
+            {
+              "name": "Hotel Lumière",
+              "price_per_night_usd": 385
+            },
+            {
+              "name": "Rive Gauche Hôtel",
+              "price_per_night_usd": 245
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "G4",
+      "source": "generator",
+      "split": "dev",
+      "turns": [
+        "Can you find hotels in Chicago for May 5 to May 8, 2026?"
+      ],
+      "checks": [
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "Chicago",
+            "check_in": "2026-05-05",
+            "check_out": "2026-05-08"
+          },
+          "expected": [
+            {
+              "name": "The Wrigleyville Hotel",
+              "price_per_night_usd": 205
+            },
+            {
+              "name": "Lakefront Tower",
+              "price_per_night_usd": 258
+            },
+            {
+              "name": "The Loop Central",
+              "price_per_night_usd": 172
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "C-H1",
+      "source": "challenge",
+      "split": "dev",
+      "turns": [
+        "What hotels are available in London from July 8 to July 12, 2026?"
+      ],
+      "checks": [
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "London",
+            "check_in": "2026-07-08",
+            "check_out": "2026-07-12"
+          },
+          "expected": [
+            {
+              "name": "The Kensington Arms",
+              "price_per_night_usd": 312
+            },
+            {
+              "name": "Thames View Lodge",
+              "price_per_night_usd": 178
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "C-H4",
+      "source": "challenge",
+      "split": "dev",
+      "turns": [
+        "Are there any hotels in Paris from January 10 to January 12, 2027?"
+      ],
+      "checks": [
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "Paris",
+            "check_in": "2027-01-10",
+            "check_out": "2027-01-12"
+          },
+          "expected": []
+        }
+      ]
+    },
+    {
+      "case_id": "G10",
+      "source": "generator",
+      "split": "dev",
+      "turns": [
+        "I need to get from Tokyo to Los Angeles on May 2, 2026 — what flights are there?"
+      ],
+      "checks": [
+        {
+          "tool": "search_flights",
+          "args": {
+            "origin": "Tokyo",
+            "destination": "Los Angeles"
+          },
+          "expected": []
+        }
+      ]
+    },
+    {
+      "case_id": "G17",
+      "source": "generator",
+      "split": "dev",
+      "turns": [
+        "Are there any flights from Denver to Miami on August 14, 2026?"
+      ],
+      "checks": [
+        {
+          "tool": "search_flights",
+          "args": {
+            "origin": "Denver",
+            "destination": "Miami"
+          },
+          "expected": []
+        }
+      ]
+    },
+    {
+      "case_id": "G13",
+      "source": "generator",
+      "split": "held_out",
+      "turns": [
+        "Find me a hotel in New York for the nights of March 20 to 23, 2026."
+      ],
+      "checks": [
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "New York",
+            "check_in": "2026-03-20",
+            "check_out": "2026-03-23"
+          },
+          "expected": [
+            {
+              "name": "The Midtown Grand",
+              "price_per_night_usd": 289
+            },
+            {
+              "name": "Hudson Yards Suites",
+              "price_per_night_usd": 342
+            },
+            {
+              "name": "The Bowery Inn",
+              "price_per_night_usd": 198
+            },
+            {
+              "name": "Liberty Plaza Hotel",
+              "price_per_night_usd": 225
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "C-H2",
+      "source": "challenge",
+      "split": "held_out",
+      "turns": [
+        "Find me a hotel in San Francisco from May 18 to May 22, 2026."
+      ],
+      "checks": [
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "San Francisco",
+            "check_in": "2026-05-18",
+            "check_out": "2026-05-22"
+          },
+          "expected": [
+            {
+              "name": "Union Square Regency",
+              "price_per_night_usd": 334
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "C-H3",
+      "source": "challenge",
+      "split": "held_out",
+      "turns": [
+        "I need a hotel in Miami from August 28 to September 2, 2026."
+      ],
+      "checks": [
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "Miami",
+            "check_in": "2026-08-28",
+            "check_out": "2026-09-02"
+          },
+          "expected": [
+            {
+              "name": "Ocean Drive Resort",
+              "price_per_night_usd": 315
+            },
+            {
+              "name": "Biscayne Bay Hotel",
+              "price_per_night_usd": 189
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "G12",
+      "source": "generator",
+      "split": "held_out",
+      "turns": [
+        "I want to fly from Chicago to Denver on October 2, 2026 — what are my options?"
+      ],
+      "checks": [
+        {
+          "tool": "search_flights",
+          "args": {
+            "origin": "Chicago",
+            "destination": "Denver"
+          },
+          "expected": [
+            {
+              "flight_number": "UA 2044",
+              "price_usd": 148
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "G1",
+      "source": "generator",
+      "split": "held_out",
+      "turns": [
+        "Find me a flight from New York to Miami on March 12, 2026."
+      ],
+      "checks": [
+        {
+          "tool": "search_flights",
+          "args": {
+            "origin": "New York",
+            "destination": "Miami"
+          },
+          "expected": [
+            {
+              "flight_number": "DL 883",
+              "price_usd": 214
+            },
+            {
+              "flight_number": "B6 1029",
+              "price_usd": 189
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "G8",
+      "source": "generator",
+      "split": "held_out",
+      "turns": [
+        "I'm thinking about a weekend in Miami in early August. Any flights from New York on August 7, 2026?",
+        "Great, can you add a hotel for that weekend too?"
+      ],
+      "checks": [
+        {
+          "tool": "search_flights",
+          "args": {
+            "origin": "New York",
+            "destination": "Miami"
+          },
+          "expected": [
+            {
+              "flight_number": "DL 883",
+              "price_usd": 214
+            },
+            {
+              "flight_number": "B6 1029",
+              "price_usd": 189
+            }
+          ]
+        },
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "Miami",
+            "check_in": "2026-08-07",
+            "check_out": "2026-08-09"
+          },
+          "expected": [
+            {
+              "name": "Ocean Drive Resort",
+              "price_per_night_usd": 315
+            },
+            {
+              "name": "South Beach Palms",
+              "price_per_night_usd": 268
+            },
+            {
+              "name": "Biscayne Bay Hotel",
+              "price_per_night_usd": 189
+            }
+          ]
+        },
+        {
+          "tool": "search_hotels",
+          "args": {
+            "city": "Miami",
+            "check_in": "2026-08-07",
+            "check_out": "2026-08-10"
+          },
+          "expected": [
+            {
+              "name": "Ocean Drive Resort",
+              "price_per_night_usd": 315
+            },
+            {
+              "name": "South Beach Palms",
+              "price_per_night_usd": 268
+            },
+            {
+              "name": "Biscayne Bay Hotel",
+              "price_per_night_usd": 189
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

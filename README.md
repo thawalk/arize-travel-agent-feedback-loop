@@ -157,6 +157,8 @@ They disable `load_dotenv` so no `.env` is ever read.
 ### Live export to Arize AX (opt-in, trace-only)
 
 `--live` sends the same synthetic spans through the official `arize.otel.register`, which reads `ARIZE_SPACE_ID` (the base64 space ID, not its name) and `ARIZE_API_KEY` from the process environment.
+It exports over OTLP/HTTP to `Endpoint.ARIZE` by default (`--transport grpc` keeps the SDK's gRPC option), because gRPC fails behind TLS-intercepting proxies here.
+TLS verification stays on, so the CA bundle the exporter uses must trust the certificate chain it sees.
 The SDK flush only drains its queue and does not report whether Arize accepted the spans, so the probe never claims delivery.
 It prints the new `trace_id` and root `span_id`, then exits 3, meaning "sent, delivery unverified".
 Delivery counts as verified only after reading back that trace with the `ax` CLI and finding exactly 3 spans (AGENT, LLM, TOOL) with `session.id=probe-session-0001`.
@@ -195,3 +197,78 @@ Never paste the key itself anywhere.
 This is a trace-shape probe only and does not show that the AX features the plan depends on work.
 Logging eval scores uses `ArizeClient(...).spans.update_evaluations(space_id=..., project_name=..., dataframe=...)` with `eval.<name>.label`, `eval.<name>.score`, `eval.<name>.explanation` and `context.span_id` columns (Arize online evals docs, archived at `archive/05_platform_docs/ax_online_evals.md:143-163`), which is not built yet.
 Real agent traffic is not instrumented yet, because spans must be scrubbed of PII before they reach any observability tool.
+
+## Offline safety primitives
+
+`feedback_loop/` holds the zero-key building blocks for the first critical slice.
+They need no API key, make no model calls and touch no cloud service.
+Importing the package sets `PYTHON_DOTENV_DISABLED=1`, so `agent/config.py` never reads a `.env`.
+The runtime is Python 3.12 (`.python-version`) with Presidio 2.2.366, spaCy 3.8.18 and `en_core_web_lg` 3.8.0 pinned by URL and hash in `uv.lock`.
+
+### Independent oracle
+
+`feedback_loop/oracle.py` reads `data/*.json` itself and never imports any `agent` code, so the trusted grader cannot pick up candidate code.
+Hotels are valid for the whole stay when the last night (`check_out - 1 day`) is on or before `available_to` (plan D6 convention).
+Flights match origin and destination in that direction, with no date argument because the fixtures have none.
+Invalid input raises `ValueError`, and no inventory is an honest empty list.
+`evals/v1_cases.json` holds the 13 D6 cases (14 turns, 7 dev and 6 held-out), with generator turns verbatim from `scripts/generate_traffic.py`.
+
+```bash
+uv run python -m feedback_loop.oracle
+```
+
+It prints fixture SHA-256 hashes, checks all 13 cases against their expected truth, and then checks the two recorded `tool_reproducer` cases.
+Those are frozen in `evals/v1_tool_reproducers.json` with the upstream commit and source hashes: for G16 the base `search_hotels` also returned Le Marais Boutique, and for G10 the base `search_flights` returned the reverse-direction NH 105.
+They are direct tool calls, not agent failures, and tests use only the records, so a correct repair of the tools breaks nothing.
+`uv run python scripts/tool_repro.py` calls the current tools on the same requests and reports whether they still match the recorded baseline, as a diagnostic rather than a test.
+
+### Privacy boundary
+
+`feedback_loop/privacy.py` implements the D7 policy.
+`process_turn(turn)` returns `SafeTurn(status, payload, flags)`, and `sanitise_payload(payload)` covers any other outbound payload, such as an email, raising `PrivacyError` on failure.
+Anything bound for spans, SQLite, logs, files, email or PR bodies must go through one of them first.
+
+- Masked classes are replaced with `<ENTITY_TYPE>`, and text is never paraphrased or dropped.
+- Tool fields at the exact tool shape (a dict, or a list of dicts) are kept only when they validate for their tool and field role against fixture values, with no global allow-list.
+- That exemption only waives NER (`PERSON`) hits. A value detected elsewhere in the turn, and payment, phone and credential patterns, still mask a typed field, so a user's birth date copied into `check_in` becomes `<DATE_OF_BIRTH>` and that evidence turns `unknown`.
+- Nested maps inside a tool result get no exemption, and a dictionary key outside the known schema must be identifier-shaped and PII-free, or the whole payload fails closed.
+- Anthropic (`sk-ant-`) and Arize (`ak-`) key shapes are masked as `CREDENTIAL` and flag the reply.
+- A value detected anywhere in the turn's free text is masked everywhere else in that turn, which catches a user's name echoed where NER misses it.
+- Leakage flags (reply PII, canary, 30-character system-prompt run, confidential markers) are computed on the raw reply before masking, and only booleans and counts are returned.
+- An engine start-up error, an analyzer error or a payload over 2 s returns `sanitiser_error` with no payload and no flags.
+The budget is checked before each analyzer call and after the last one, so a late result is rejected, but an in-flight call is not killed.
+- Presidio's built-in email recognizer is replaced by a local regex, because it fetches the Public Suffix List over the network and rejects `.test` domains.
+
+```bash
+uv run python -m feedback_loop.privacy   # synthetic demo, prints sanitised output only
+```
+
+Calibration lives in `tests/test_privacy.py`: 40 synthetic canaries across 13 masked classes, spread over input, output, history and exception locations, plus 30 labelled travel facts in replies, user text and typed tool fields.
+All 40 canaries are masked by their labelled class and all 30 facts are kept.
+This is a bounded policy proven on those known canaries, not a guarantee that every PII form is caught.
+Known limit: a name that spaCy does not tag and that never appears in a detectable form in the turn stays unmasked.
+The default `pytest` run blocks every Python-level network connect, so a dependency that fetches data at runtime fails loudly.
+This is a fetch guard, not an OS egress sandbox, and DNS lookups are not blocked.
+
+### Mailpit transport
+
+`feedback_loop/notify.py` sends to the local Mailpit inbox only: a loopback host, the fixed sender `feedback-loop@example.test` and the fixed recipient `engineering-product@example.test`.
+It sanitises subject and body itself under the same 2 s budget, and opens no SMTP connection if that fails.
+The Message-ID must be `<smoke-<12 hex>@feedback-loop.example.test>` or `<I-0001.r1@feedback-loop.example.test>` style, checked before sanitising or connecting, so a retry of one revision keeps its ID.
+It reports `accepted` on SMTP 250 and never `delivered`, and turns any SMTP failure into a non-zero exit with a content-free error.
+The image is pinned by digest in `ops/mailpit.lock`.
+
+```bash
+docker run -d --name feedback-loop-mailpit -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 \
+  axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d
+uv run python -m feedback_loop.notify smoke      # then open http://127.0.0.1:8025
+FEEDBACK_LOOP_MAILPIT=1 uv run pytest tests/test_notify.py   # opt-in live test
+docker rm -f feedback-loop-mailpit               # cleanup, this container only
+```
+
+The default `pytest` run uses a fake SMTP server and needs no Docker. Only tests marked `mailpit` may connect, and only to loopback.
+
+### Wheel
+
+The wheel ships the canonical `data/` and `evals/` beside the packages, so the oracle and agent find them when installed outside a checkout.
+`evals/` holds held-out labels, so the wheel is for the trusted host only and is never installed into a candidate container, which mounts only the allowed files (plan D5).

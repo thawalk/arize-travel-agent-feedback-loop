@@ -75,15 +75,22 @@ def run_offline() -> tuple[str, str, list]:
     return trace_id, root_span_id, list(exporter.get_finished_spans())
 
 
-def run_live(project: str) -> int:
+def run_live(project: str, transport: str = "http") -> int:
     missing = [name for name in LIVE_ENV if not os.getenv(name)]
     if missing:
         print(f"--live needs these env vars set: {', '.join(missing)}", file=sys.stderr)
         return 2
-    from arize.otel import register
+    from arize.otel import Endpoint, Transport, register
 
+    # OTLP/HTTP is the default: the SDK's gRPC default fails behind TLS-intercepting
+    # proxies. TLS verification stays on, so the CA bundle in use must trust the chain.
     provider = register(
-        project_name=project, batch=False, set_global_tracer_provider=False, verbose=False
+        project_name=project,
+        endpoint=Endpoint.ARIZE,
+        transport=Transport.HTTP if transport == "http" else Transport.GRPC,
+        batch=False,
+        set_global_tracer_provider=False,
+        verbose=False,
     )
     trace_id, root_span_id = emit_turn(provider.get_tracer(__name__))
     drained = provider.force_flush()
@@ -105,9 +112,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--live", action="store_true", help="export to Arize AX (opt-in)")
     parser.add_argument("--project", default="travel-agent-probe")
+    parser.add_argument("--transport", choices=["http", "grpc"], default="http")
     args = parser.parse_args(argv)
     if args.live:
-        return run_live(args.project)
+        return run_live(args.project, args.transport)
     trace_id, root_span_id, spans = run_offline()
     print(f"trace_id={trace_id} root_span_id={root_span_id}")
     for span in spans:

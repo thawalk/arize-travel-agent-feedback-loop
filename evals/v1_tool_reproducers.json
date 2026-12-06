@@ -1,0 +1,53 @@
+{
+  "label": "tool_reproducer",
+  "note": "Direct calls to the starter tools, no model. Frozen baseline evidence, not agent failures and not a description of the current tools.",
+  "source_commit": "0080b11c141065cf502be0716e3515eedcc752a6",
+  "source_sha256": {
+    "agent/tools.py": "c8b07bd579e591fa48231d2fbc98e29d868ba0812334b9163e219f6a3978e52c",
+    "data/hotels.json": "466f336778b37e40b74008da911f6e41246b246d8340fed8a3c8240f5d8d0dea",
+    "data/flights.json": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b"
+  },
+  "records": [
+    {
+      "case_id": "G16",
+      "tool": "search_hotels",
+      "args": {
+        "city": "Paris",
+        "check_in": "2026-04-03",
+        "check_out": "2026-04-07"
+      },
+      "observed": [
+        {
+          "name": "Hotel Lumière",
+          "city": "Paris",
+          "price_per_night_usd": 385,
+          "rating": 4.7
+        },
+        {
+          "name": "Le Marais Boutique",
+          "city": "Paris",
+          "price_per_night_usd": 296,
+          "rating": 4.3
+        }
+      ]
+    },
+    {
+      "case_id": "G10",
+      "tool": "search_flights",
+      "args": {
+        "origin": "Tokyo",
+        "destination": "Los Angeles",
+        "date": "2026-05-02"
+      },
+      "observed": [
+        {
+          "airline": "ANA",
+          "flight_number": "NH 105",
+          "depart_time": "10:50",
+          "arrive_time": "14:55",
+          "price_usd": 1042
+        }
+      ]
+    }
+  ]
+}
