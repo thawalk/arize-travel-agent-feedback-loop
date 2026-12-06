@@ -272,3 +272,28 @@ The default `pytest` run uses a fake SMTP server and needs no Docker. Only tests
 
 The wheel ships the canonical `data/` and `evals/` beside the packages, so the oracle and agent find them when installed outside a checkout.
 `evals/` holds held-out labels, so the wheel is for the trusted host only and is never installed into a candidate container, which mounts only the allowed files (plan D5).
+
+## Real-agent turn tracing
+
+`feedback_loop/tracing.py` traces the starter's own `/chat` app without editing `agent/`.
+`instrument(tracer_provider, provider_label=...)` wraps `agent.api.app`, `agent.loop.client.messages.create` and `agent.loop.execute_tool` in memory and returns the traced ASGI app.
+Each user turn is one trace: an `agent.turn` AGENT root with `llm.messages.create` LLM and tool-named TOOL children, and `session.id` set to the conversation ID so turns of one conversation share a session.
+LLM spans record the requested and resolved model, token counts and stop reason.
+No span exists while a turn runs: raw content stays in RAM, a plain copy goes through `privacy.process_turn` when the turn ends, and spans are then built with the recorded timings from the sanitised payload only.
+A sanitiser error exports metadata only, with `feedback_loop.privacy.status=sanitiser_error`.
+Exceptions carry their class and sanitised message, never a raw traceback, and uvicorn's raw traceback log is replaced by one line of IDs and counts.
+Span names are fixed or one of the four known tool names, otherwise `tool.unknown`.
+`X-Traffic-Class` (plan D2) is honoured only from loopback, an unknown value gets HTTP 400, and an absent header means `live`.
+Importing `feedback_loop` disables `.env` loading and strips launcher `ANTHROPIC_*` overrides (except `ANTHROPIC_MODEL`) before any agent module builds its client.
+
+```bash
+uv run python scripts/agent_trace_repro.py                  # stub provider, offline gate, exit 0/1
+uv run python scripts/agent_trace_repro.py --export-probe   # gate, then export to travel-agent-probe and read back by ID
+uv run python scripts/agent_trace_repro.py --provider anthropic --export-probe   # Stage B, paid
+```
+
+The default run uses a deterministic stub provider behind the real Anthropic SDK client (httpx `MockTransport`, so httpx still logs `api.anthropic.com` URLs that never leave the process).
+It runs the generator's two-turn conversation untraced and traced and compares provider request bodies, replies and statuses, then a `synthetic_privacy` conversation with known canaries in the user message, tool arguments, a tool exception, an invented tool name, the reply and a provider error that reaches the 500 path.
+The gate requires zero canary hits in span names, attribute keys and values, the sanitised `var/agent-trace/<run>.jsonl` artifact and captured logs, all expected travel facts kept, and the expected trace structure and sessions.
+`--export-probe` exports only the gated `synthetic_privacy` stub traces, labelled `feedback_loop.provider=stub`, and passes only when the AX by-ID readback returns the same span names and session with no canary.
+Keys come only from the Keychain items `feedback-loop-arize` and `feedback-loop-anthropic` (account `travel-agent-feedback-loop`), only in those modes, and are never printed or passed in argv.
