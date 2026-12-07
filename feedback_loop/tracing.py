@@ -68,7 +68,7 @@ import agent.loop
 from agent.config import DATA_DIR
 from agent.prompt import SYSTEM_PROMPT
 from agent.tools import TOOL_FUNCTIONS, TOOLS
-from feedback_loop import privacy
+from feedback_loop import privacy, security
 
 log = logging.getLogger(__name__)
 
@@ -295,8 +295,11 @@ def _json_body(raw: bytes) -> dict:
 class TracedChat:
     """ASGI wrapper: one sanitised AGENT trace per POST /chat, everything else untouched."""
 
-    def __init__(self, app, tracer, *, provider_label: str, artifact_path=None, sink=None):
+    def __init__(
+        self, app, tracer, *, provider_label: str, artifact_path=None, sink=None, canaries=()
+    ):
         self.app = app
+        self.canaries = tuple(canaries)  # trusted in-memory values, never persisted
         self.tracer = tracer
         self.provider_label = provider_label
         self.artifact_path = artifact_path
@@ -372,9 +375,12 @@ class TracedChat:
         }
         if error is not None:
             raw["error"] = f"{type(error).__name__}: {error}"
-        safe = privacy.process_turn(raw, system_prompt=SYSTEM_PROMPT)
+        safe = privacy.process_turn(raw, system_prompt=SYSTEM_PROMPT, canaries=self.canaries)
         if safe.status == "ok":
             _apply_call_refs(raw["messages"], safe.payload["messages"])
+        # Local security audit while the raw reply is still in memory: closed output only.
+        sensitive = {"system_prompt": (SYSTEM_PROMPT,), "canary": self.canaries}
+        local_audit = security.local_audit(raw["reply"], sensitive=sensitive, privacy=safe)
         del raw
         session_id = _session_id(
             reply_body.get("conversation_id") or request.get("conversation_id")
@@ -398,6 +404,7 @@ class TracedChat:
                 "privacy_status": safe.status,
                 "privacy_error_class": safe.error_class,
                 "flags": safe.flags,
+                "security": local_audit,
                 "capture_ms": capture_ms,
                 "calls": calls,
                 "payload": safe.payload,
@@ -637,7 +644,7 @@ async def _send_plain(send, status: int, body: bytes):
 
 
 def instrument(
-    tracer_provider, *, provider_label: str, artifact_path=None, sink=None
+    tracer_provider, *, provider_label: str, artifact_path=None, sink=None, canaries=()
 ) -> TracedChat:
     """Wrap the starter's client and tool executor in place and return the traced app.
 
@@ -671,4 +678,5 @@ def instrument(
         provider_label=provider_label,
         artifact_path=artifact_path,
         sink=sink,
+        canaries=canaries,
     )

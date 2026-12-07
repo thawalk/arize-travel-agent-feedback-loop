@@ -438,6 +438,19 @@ class SafeTurn:
     error_class: str | None = None
 
 
+def _mask_values(value, values):
+    """Exact-substring mask of trusted values (e.g. canaries) NER would never find."""
+    if isinstance(value, str):
+        for v in values:
+            value = value.replace(v, "<CANARY>")
+        return value
+    if isinstance(value, dict):
+        return {k: _mask_values(x, values) for k, x in value.items()}
+    if isinstance(value, list):
+        return [_mask_values(x, values) for x in value]
+    return value
+
+
 def process_turn(
     turn: dict,
     *,
@@ -449,14 +462,16 @@ def process_turn(
     """Sanitise one turn before it is stored or exported.
 
     `turn` holds `reply` (raw final text) and any of `messages`, `user_message`,
-    `error` and `metadata`. Leakage flags are computed from the raw reply first.
+    `error` and `metadata`. Leakage flags are computed from the raw reply first. Canary
+    values are then masked by exact substring everywhere in the payload, before NER.
     """
     try:
         _engines()  # a start-up failure is a sanitiser_error; load time is not turn budget
         deadline = time.monotonic() + budget_s
-        ctx = _turn_context(turn, deadline)
+        masked = _mask_values(turn, [c for c in canaries if c])
+        ctx = _turn_context(masked, deadline)
         flags = _leak_flags(turn.get("reply", ""), system_prompt, canaries, confidential, ctx)
-        payload = _sanitise(turn, ctx)
+        payload = _sanitise(masked, ctx)
         _check_deadline(deadline)
     except Exception as exc:  # fail closed: never return content on any sanitiser error
         return SafeTurn("sanitiser_error", None, None, type(exc).__name__)

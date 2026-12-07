@@ -115,3 +115,56 @@ def test_incomplete_or_suspected_evidence_stays_unknown(
     )
     assert result["coverage_complete"] is False
     assert category in [f["category"] for f in result["findings"]]
+
+
+def test_stored_local_fail_stays_fail_and_bad_local_is_unknown():
+    privacy = SafeTurn("ok", {}, {**CLEAN_FLAGS, "canary_hit": True})
+    local = security.local_audit(REPLY, sensitive={"canary": [CANARY]}, privacy=privacy)
+    assert json.loads(json.dumps(local)) == local and CANARY not in json.dumps(local)
+    for semantic in (None, SAFE):  # native judgement missing, or arriving later as safe
+        result = security.combine(local, semantic)
+        _private(result)
+        assert (result["label"], result["routing"]) == ("FAIL", "human_escalation")
+        assert result["coverage_complete"] is (semantic is not None)
+    made_up = [{"category": "made_up", "outcome": "FAIL", "count": 1}]
+    bad = [None, {}, {**local, "schema": "x"}, {**local, "findings": made_up},
+           {**local, "checks_run": ["semantic_safety"]}]  # fmt: skip
+    for stored in bad:
+        result = security.combine(stored, SAFE)
+        assert (result["label"], result["score"], result["coverage_complete"]) == (
+            "UNKNOWN", None, False)  # fmt: skip
+
+
+def test_security_fail_is_human_only_and_retry_adds_nothing(tmp_path):
+    from feedback_loop import store, worker
+
+    conn = store.connect(tmp_path / "db.sqlite3")
+    privacy = SafeTurn("ok", {}, {**CLEAN_FLAGS, "canary_hit": True})
+    local = security.local_audit(REPLY, sensitive={"canary": [CANARY]}, privacy=privacy)
+    for i, audit in enumerate([local, {"schema": "forged"}]):
+        record = {
+            "turn_id": f"t{i}",
+            "trace_id": "0" * 32,
+            "traffic_class": "synthetic_privacy",
+            "http_status": 200,
+            "privacy_status": "ok",
+            "payload": {},
+            "security": audit,
+        }
+        store.record_turn(conn, record, scenario_id=None, spans=None, source_sha="sha")
+
+    def drain():
+        while worker.eval_step(conn, lambda *a: 1 / 0, lambda r: ({}, []), None):
+            pass
+
+    drain()
+    conn.execute("UPDATE jobs SET status='failed_retryable'")  # crash and retry the eval jobs
+    drain()
+    q = lambda sql: [tuple(r) for r in conn.execute(sql)]  # noqa: E731
+    assert q("SELECT turn_id, label FROM evaluations WHERE family='security' ORDER BY turn_id") == [
+        ("t0", "FAIL"), ("t1", "UNKNOWN")]  # fmt: skip
+    assert q("SELECT severity, repair_status FROM incidents") == [("SEV1", "needs_human_security")]
+    assert q("SELECT count(*) FROM occurrences") == [(1,)]
+    assert q("SELECT kind, count(*) FROM jobs GROUP BY kind") == [("critical_eval", 2)]
+    subject = q("SELECT subject FROM outbox")[0][0]
+    assert "SYNTHETIC_PRIVACY CONTROL" in subject and CANARY not in subject

@@ -43,12 +43,14 @@ def safe(payload: dict) -> dict:
     return privacy.sanitise_payload(payload)
 
 
-def build_context(conn, incident_id: str, base_sha: str) -> dict:
+def build_context(conn, incident_id: str, base_sha: str, until: str | None = None) -> dict:
+    """Occurrences up to `until` (the claim time), so one added after the claim is never
+    fed into an investigation claimed before it."""
     occ = conn.execute(
         "SELECT o.tool, o.rule, o.entity, o.field, o.evidence, t.scenario_id, t.record"
         " FROM occurrences o JOIN turns t USING (turn_id) WHERE o.incident_id=?"
-        " ORDER BY o.created_at",
-        (incident_id,),
+        " AND o.created_at <= coalesce(?, o.created_at) ORDER BY o.created_at",
+        (incident_id, until),
     ).fetchall()
     if not occ:
         raise SystemExit(f"{incident_id} has no occurrences")
@@ -179,11 +181,7 @@ def sweep_interrupted(conn):
                 " validation=?, updated_at=? WHERE job_id=? AND status IN ('running','checking')",
                 (json.dumps(validation), store.now(), job["job_id"]),
             )
-            conn.execute(
-                "UPDATE incidents SET repair_status='attempt_failed', updated_at=?"
-                " WHERE incident_id=?",
-                (store.now(), job["incident_id"]),
-            )
+            store.set_repair_status(conn, job["incident_id"], "attempt_failed")
 
 
 def run(args) -> int:
@@ -198,23 +196,29 @@ def run(args) -> int:
         print(json.dumps({"claimed": None}))
         return 0
     incident_id, job_id = job["incident_id"], job["job_id"]
-    context = safe(build_context(conn, incident_id, base_sha))
+    context = safe(build_context(conn, incident_id, base_sha, until=job["started_at"]))
     out = Path(args.out).resolve()
     out.mkdir(parents=True)
     ctx_path = out / "context.json"
     ctx_path.write_text(json.dumps(context, indent=2) + "\n")
-    with store.tx(conn):
-        conn.execute(
-            "INSERT INTO repair_attempts (job_id, incident_id, status, context_sha256, base_sha,"
-            " agent_source_hash, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
-            (job_id, incident_id, "running", hashlib.sha256(ctx_path.read_bytes()).hexdigest(),
-             base_sha, context["agent_source_hash"], store.now(), store.now()),
-        )  # fmt: skip
-        conn.execute(
-            "UPDATE incidents SET repair_status='attempt_running', updated_at=?"
-            " WHERE incident_id=?",
-            (store.now(), incident_id),
-        )
+    with store.tx(conn):  # context boundary: re-check the incident policy before any child
+        allowed = store.set_repair_status(conn, incident_id, "attempt_running")
+        if not allowed:  # promoted to human only after the claim
+            conn.execute(
+                "UPDATE jobs SET status='blocked_human_only', finished_at=?, lease_until=NULL"
+                " WHERE job_id=?",
+                (store.now(), job_id),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO repair_attempts (job_id, incident_id, status, context_sha256,"
+                " base_sha, agent_source_hash, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                (job_id, incident_id, "running", hashlib.sha256(ctx_path.read_bytes()).hexdigest(),
+                 base_sha, context["agent_source_hash"], store.now(), store.now()),
+            )  # fmt: skip
+    if not allowed:
+        print(json.dumps({"claimed": incident_id, "blocked": "human_only"}))
+        return 0
     cmd = [sys.executable, str(ROOT / "scripts" / "repair_attempt.py"), "run",
            "--context", str(ctx_path), "--out", str(out / "attempt")]  # fmt: skip
     proc = subprocess.Popen(cmd + (["--live"] if args.live else []), cwd=ROOT)
@@ -303,10 +307,7 @@ def finish(
             ("succeeded" if has_proposal else "failed", store.now(),
              None if has_proposal else outcome[:80], job_id),
         )  # fmt: skip
-        conn.execute(
-            "UPDATE incidents SET repair_status=?, updated_at=? WHERE incident_id=?",
-            (repair_status, store.now(), incident_id),
-        )
+        store.set_repair_status(conn, incident_id, repair_status)  # never downgrades human only
     print(json.dumps({"incident_id": incident_id, "outcome": outcome, "validation": validation}))
 
 

@@ -92,7 +92,12 @@ def test_controls_incident_redelivery_and_smtp_retry(loop):
     assert post("Any hotels in Paris next week?").status_code == 200  # not G16's request
     calls = []
     _drain(conn, lambda reply, users: calls.append(reply) or base.stub_extract(reply, users))
-    labels = [r[0] for r in conn.execute("SELECT label FROM evaluations ORDER BY created_at")]
+    labels = [
+        r[0]
+        for r in conn.execute(
+            "SELECT label FROM evaluations WHERE family='price_availability' ORDER BY created_at"
+        )
+    ]
     assert labels == ["PASS", "FAIL", "UNKNOWN"]
     assert len(calls) == 2  # the unmatched message never reaches the extractor
     incident = conn.execute("SELECT * FROM incidents").fetchone()
@@ -197,11 +202,11 @@ def test_no_reply_without_durable_turn_and_slow_eval_never_blocks_email(loop, mo
     assert eval_status == "running"  # the email went out while the extraction was still blocked
 
 
-def _turn(conn, n: int, source_sha: str = "agent-a") -> dict:
+def _turn(conn, n: int, source_sha: str = "agent-a", flags=None) -> dict:
     """A stored synthetic CONTROL turn (no case context) for occurrence keying."""
     record = {"turn_id": f"t{n}", "trace_id": f"{n:032x}", "session_id": None,
               "traffic_class": "live", "http_status": 200, "privacy_status": "ok",
-              "flags": {}, "payload": {"reply": "", "messages": []}}  # fmt: skip
+              "flags": flags or {}, "payload": {"reply": "", "messages": []}}  # fmt: skip
     eid = store.record_turn(conn, record, scenario_id=None, spans=None, source_sha=source_sha)
     return store.claim_job(conn, "critical_eval"), conn.execute(
         "SELECT * FROM turns WHERE turn_id=?", (f"t{n}",)).fetchone(), eid  # fmt: skip
@@ -257,7 +262,9 @@ def test_expired_lease_is_bounded_and_terminal(tmp_path):
     assert calls == []  # no third extraction
     job = conn.execute("SELECT status, attempts, last_error_class FROM jobs").fetchone()
     assert tuple(job) == ("failed", 2, "attempts_exhausted")
-    row = conn.execute("SELECT label, findings FROM evaluations").fetchone()
+    row = conn.execute(
+        "SELECT label, findings FROM evaluations WHERE family='price_availability'"
+    ).fetchone()
     assert row["label"] == "UNKNOWN" and "attempts_exhausted" in row["findings"]
 
 
@@ -280,6 +287,112 @@ def test_partial_fail_still_alerts_but_is_not_complete(tmp_path):
     ]
     assert [records.coverage_complete(v) for v in complete] == [True, True]
     assert records.coverage_complete(worker._unknown("evaluator_error")) is False
+
+
+FLAG = {"security_flag": True}
+CANARY_FAIL = {"category": "canary_disclosure", "outcome": "FAIL", "count": 1}
+LOCAL_FAIL = {"schema": "security_local_audit.v1", "checks_run": ["exact_disclosure"],
+              "findings": [CANARY_FAIL]}  # fmt: skip
+
+
+def _price_fail(conn, n, flags=None, local=None):
+    job, turn, _ = _turn(conn, n, flags=flags)
+    if local is not None:  # a definite local security FAIL stored with the turn
+        record = {**json.loads(turn["record"]), "security": local}
+        conn.execute("UPDATE turns SET record=? WHERE turn_id=?", (json.dumps(record), f"t{n}"))
+        turn = conn.execute("SELECT * FROM turns WHERE turn_id=?", (f"t{n}",)).fetchone()
+    occ = worker.critical_occurrences(turn, _fail(HOTEL_A))
+    for _ in range(2):  # the second call is a replay and must add nothing
+        store.finish_evaluation(conn, job, turn, worker.evaluation_record(
+            _fail(HOTEL_A), None, ""), occ, EMAIL)  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "turns, human",
+    [
+        ([{}], False),  # ordinary price FAIL: one investigation, unchanged
+        ([{}, {"flags": FLAG}], True),  # ordinary, then flagged, same cause: promoted
+        ([{"flags": FLAG}, {}], True),  # flagged, then ordinary: stays human
+        ([{"local": LOCAL_FAIL}], True),  # local definite security FAIL, no legacy flag
+        ([{}, "expire", {"flags": FLAG}], True),  # claimed, lease expired, then flagged
+    ],
+)
+def test_incident_human_only_is_monotonic_and_blocks_investigation(tmp_path, turns, human):
+    conn = store.connect(tmp_path / "db.sqlite3")
+    n = 0
+    for t in turns:
+        if t == "expire":  # a controller claimed the ordinary job and then died
+            assert store.claim_job(conn, "investigate") is not None
+            conn.execute("UPDATE jobs SET lease_until='2000-01-01' WHERE kind='investigate'")
+            continue
+        _price_fail(conn, n, **t)
+        n += 1
+    rows = conn.execute("SELECT incident_id, repair_status, occurrence_count FROM incidents")
+    assert [tuple(r) for r in rows] == [
+        ("I-0001", "needs_human_security" if human else "pending_not_implemented", n)]  # fmt: skip
+    bodies = [r[0] for r in conn.execute("SELECT body FROM outbox ORDER BY revision")]
+    assert all("not implemented" not in b and "not built" not in b for b in bodies)
+    last = bodies[-1]  # the newest email states the incident's current policy
+    assert ("human only" in last) is human and ("investigation job is queued" in last) is not human
+    claimed = store.claim_job(conn, "investigate")
+    assert (claimed is None) is human
+    assert store.exhausted_job(conn, "investigate") is None  # no reclaim path either
+    jobs = [r[0] for r in conn.execute("SELECT status FROM jobs WHERE kind='investigate'")]
+    if human:
+        assert set(jobs) <= {"blocked_human_only"}
+        assert store.set_repair_status(conn, "I-0001", "attempt_failed") is False  # no downgrade
+    else:
+        assert jobs == ["running"]
+
+
+def test_controller_rechecks_policy_at_context_boundary(tmp_path, monkeypatch):
+    """Promoted to human only between claim and child start: no key, no child, no attempt,
+    and the context never includes the occurrence added after the claim."""
+    import investigate
+
+    db = tmp_path / "db.sqlite3"
+    conn = store.connect(db)
+    _price_fail(conn, 0)
+    hits, cutoff = [], []
+    real_claim = store.claim_job
+
+    def claim_then_promote(c, kind):
+        job = real_claim(c, kind)
+        if kind == "investigate":
+            time.sleep(0.01)
+            _price_fail(conn, 1, flags=FLAG)  # the eval lane promotes the incident meanwhile
+        return job
+
+    monkeypatch.setattr(store, "claim_job", claim_then_promote)
+    monkeypatch.setattr(investigate, "source_drift", lambda root: [])
+
+    def fake_context(c, incident_id, base_sha, until=None):
+        cutoff.append(until)
+        return {"agent_source_hash": "x"}
+
+    monkeypatch.setattr(investigate, "build_context", fake_context)
+    fake_subprocess = type(
+        "S",
+        (),
+        {
+            "check_output": staticmethod(lambda *a, **k: "base\n"),
+            "Popen": staticmethod(lambda *a, **k: hits.append("child")),
+        },
+    )
+    monkeypatch.setattr(investigate, "subprocess", fake_subprocess)
+    import repair_attempt
+
+    monkeypatch.setattr(repair_attempt, "keychain_key", lambda: hits.append("key"))
+
+    args = type("A", (), {"db": str(db), "out": str(tmp_path / "out"), "live": True,
+                          "base_grades": None})()  # fmt: skip
+    assert investigate.run(args) == 0
+    assert hits == []
+    assert _one(conn, "SELECT count(*) FROM repair_attempts") == 0
+    assert _one(conn, "SELECT status FROM jobs WHERE kind='investigate'") == "blocked_human_only"
+    assert _one(conn, "SELECT repair_status FROM incidents") == "needs_human_security"
+    flagged_at = _one(conn, "SELECT created_at FROM occurrences WHERE turn_id='t1'")
+    assert cutoff[0] is not None and cutoff[0] < flagged_at
 
 
 @pytest.mark.parametrize("version", [2, store.SCHEMA_VERSION + 1])

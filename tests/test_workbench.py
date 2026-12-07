@@ -136,3 +136,20 @@ def test_snapshot_is_one_read_transaction_under_a_concurrent_writer(db, monkeypa
     state = workbench.snapshot(db, "live")
     assert writes and [e["turn_id"] for e in state["evaluations"]] == [TURN]
     assert len(workbench.snapshot(db, "live")["evaluations"]) == 2  # visible to the next one
+
+
+@pytest.mark.parametrize("with_security", [False, True])
+def test_security_is_listed_missing_only_without_its_rows(db, with_security):
+    if with_security:  # a partial security FAIL: native semantic check missing
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO evaluations VALUES ('e2',?,'ev1','security','security_grade.v1@x',"
+            "'FAIL',0,'[]','{}','j1','2026-01-01','c','s',0)",
+            (TURN,),
+        )
+        conn.commit()
+        conn.close()
+    state = client(db, source="control").get("/ops/state").json()
+    coverage = json.dumps(state)
+    planned = state["coverage"]["planned_without_evaluator"]
+    assert ("Security" in planned) is not with_security, coverage

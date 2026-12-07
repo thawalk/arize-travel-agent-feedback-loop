@@ -57,7 +57,7 @@ class TraceBuffer(SpanExporter):
         pass
 
 
-def build_app(conn, *, provider_label: str, source_sha: str):
+def build_app(conn, *, provider_label: str, source_sha: str, canaries=()):
     import agent.loop  # noqa: F401  the caller has already set agent.loop.client
     from feedback_loop import tracing
 
@@ -85,7 +85,7 @@ def build_app(conn, *, provider_label: str, source_sha: str):
                 conn, record, scenario_id=scenario_id, spans=spans_record, source_sha=source_sha
             )
 
-    return tracing.instrument(provider, provider_label=provider_label, sink=sink)
+    return tracing.instrument(provider, provider_label=provider_label, sink=sink, canaries=canaries)
 
 
 def agent_source_sha256() -> str:

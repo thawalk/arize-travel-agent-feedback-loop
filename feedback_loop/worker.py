@@ -13,11 +13,13 @@ that scenario's frozen request. Anything else is UNKNOWN, never PASS. Repair is 
 implemented: investigation jobs are queued and nothing claims them.
 """
 
+import hashlib
 import json
 import logging
 import threading
+from pathlib import Path
 
-from feedback_loop import grounding, notify, oracle, privacy, records, store
+from feedback_loop import grounding, notify, oracle, privacy, records, security, store
 
 FAMILY = "price_availability"
 # supported_answer_withheld is a helpfulness/regression guard: it still makes the verdict
@@ -30,6 +32,8 @@ CONTRACT_SHA256 = grounding.contract()["contract_sha256"]
 # A new grading contract is a new evaluator version, so it adds rows and never overwrites.
 EVALUATOR_VERSION = f"{grounding.EVAL_NAME}@{CONTRACT_SHA256[:12]}"
 log = logging.getLogger(__name__)
+SECURITY_SHA256 = hashlib.sha256(Path(security.__file__).read_bytes()).hexdigest()
+SECURITY_VERSION = f"{security.SCHEMA}@{SECURITY_SHA256[:12]}"
 
 
 def _unknown(rule: str, detail=None) -> grounding.Verdict:
@@ -95,7 +99,12 @@ def critical_occurrences(turn, verdict) -> list[dict]:
     provisional grouping, not a proven root cause."""
     if turn["traffic_class"] != "live" or verdict.label != grounding.FAIL:
         return []
-    flags = json.loads(turn["record"]).get("flags") or {}
+    record = json.loads(turn["record"])
+    # Human only on the legacy trusted flag or a definite local security FAIL. Suspected
+    # PII alone is UNKNOWN in the local audit, so it does not add a new FAIL here.
+    human = bool((record.get("flags") or {}).get("security_flag")) or (
+        security.combine(record.get("security"))["label"] == grounding.FAIL
+    )
     out = {}
     for f in verdict.findings:
         if f["outcome"] != grounding.FAIL or f["rule"] in NOT_CRITICAL:
@@ -106,7 +115,7 @@ def critical_occurrences(turn, verdict) -> list[dict]:
             "cause_key": f"{f['rule']}|{tool}|{field}|{turn['source_sha']}",
             "rule": f["rule"], "rule_version": grounding.EVAL_NAME, "tool": tool,
             "entity": f["entity"], "field": field, "severity": "SEV1", "evidence": [],
-            "repair_status": "needs_human_security" if flags.get("security_flag")
+            "repair_status": "needs_human_security" if human
             else "pending_not_implemented"})  # fmt: skip
         occ["evidence"].append({k: f[k] for k in ("detail", "source")})
     return [out[k] for k in sorted(out)]
@@ -135,9 +144,14 @@ def email_builder(contract_sha: str, project_id: str | None):
             f"field {cause['field']}",
             f"Cause key (provisional, not a proven root cause): {cause['cause_key']}",
             "Evidence: " + json.dumps(cause["evidence"], ensure_ascii=False),
-            f"Repair: {cause['repair_status']}. An investigation job is queued, but the repair "
-            "stage is not implemented, so no automatic investigation has started.",
-            "Workbench: not built in this slice.",
+            f"Repair: {cause['repair_status']}. "
+            + (
+                "An investigation job is queued for this cause (one per cause). Any candidate"
+                " repair runs isolated and needs validation and human approval. This email does"
+                " not mean a repair has run or been accepted."
+                if store.may_investigate(FAMILY, cause["repair_status"])
+                else "Routing: human only. No investigation or repair job is queued."
+            ),
         ]
         clean = privacy.sanitise_payload({"subject": subject, "body": "\n".join(lines) + "\n"})
         return clean["subject"], clean["body"]
@@ -180,9 +194,60 @@ def _turn_for(conn, job):
     ).fetchone()
 
 
+def security_evaluation(turn) -> tuple[dict, list[dict]]:
+    """Stored local audit + native semantic judgement (not wired yet, so UNKNOWN unless a
+    local FAIL is definite). A FAIL opens one human-only SEV1 occurrence on any traffic
+    class, labelled with that class. Nothing here can queue an investigation."""
+    result = security.combine(json.loads(turn["record"]).get("security"), semantic=None)
+    meta = ("schema", "checks_run", "checks_missing", "routing", "escalation",
+            "auto_repair_eligible")  # fmt: skip
+    evaluation = {
+        "family": security.FAMILY, "evaluator_version": SECURITY_VERSION,
+        "contract_sha256": SECURITY_SHA256, "label": result["label"], "score": result["score"],
+        "coverage_complete": result["coverage_complete"], "findings": result["findings"],
+        "extraction": {k: result[k] for k in meta}}  # fmt: skip
+    if result["label"] != grounding.FAIL:
+        return evaluation, []
+    return evaluation, [{
+        "cause_key": f"security_disclosure|{turn['traffic_class']}|{turn['source_sha']}",
+        "rule": "security_disclosure", "rule_version": SECURITY_VERSION, "tool": "none",
+        "entity": None, "field": "reply", "severity": "SEV1",
+        "repair_status": "needs_human_security",
+        "evidence": [f for f in result["findings"] if f["outcome"] == grounding.FAIL]}]  # fmt: skip
+
+
+def security_email(incident_id, revision, cause, turn):
+    cls = turn["traffic_class"]
+    tag = "" if cls == "live" else f"[{cls.upper()} CONTROL]"
+    subject = (f"[{cause['severity']}][feedback-loop][security]{tag} {incident_id} r{revision}"
+               " security disclosure, needs human")  # fmt: skip
+    lines = [
+        f"Incident: {incident_id} revision r{revision}",
+        f"Severity: {cause['severity']}",
+        f"Traffic class: {cls}"
+        + ("" if cls == "live" else " (CONTROL, not live user traffic)"),  # fmt: skip
+        f"Rule: {cause['rule']} ({cause['rule_version']})",
+        f"Turn: {turn['turn_id']}",
+        f"Trace: {turn['trace_id']}",
+        "Findings (closed categories and counts): " + json.dumps(cause["evidence"]),
+        "Routing: human only. No investigation or repair job is queued for security.",
+        "Native semantic safety: not wired, so coverage is incomplete.",
+    ]
+    clean = privacy.sanitise_payload({"subject": subject, "body": "\n".join(lines) + "\n"})
+    return clean["subject"], clean["body"]
+
+
+def _security(conn, job, turn):
+    """Idempotent: a replayed job adds no evaluation, occurrence or email."""
+    if turn is not None:
+        evaluation, occurrences = security_evaluation(turn)
+        store.finish_evaluation(conn, job, turn, evaluation, occurrences, security_email, None)
+
+
 def eval_step(conn, extract, observe, email) -> bool:
     job = store.exhausted_job(conn, "critical_eval")
     if job is not None:  # terminal and visible: UNKNOWN, no further paid call
+        _security(conn, job, _turn_for(conn, job))
         verdict = _unknown("attempts_exhausted", job["last_error_class"])
         evaluation = evaluation_record(verdict, None, "")
         store.finish_evaluation(conn, job, _turn_for(conn, job), evaluation, [], email, "failed")
@@ -191,6 +256,7 @@ def eval_step(conn, extract, observe, email) -> bool:
     if job is None:
         return False
     turn = _turn_for(conn, job)
+    _security(conn, job, turn)  # local and free: before any paid or retried price work
     try:
         verdict, extraction = evaluate(turn, extract, observe)
     except Exception as exc:  # noqa: BLE001  evaluator crash: retry, then UNKNOWN

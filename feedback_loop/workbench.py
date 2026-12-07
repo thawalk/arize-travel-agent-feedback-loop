@@ -30,12 +30,11 @@ EVENT_FIELDS = ("event", "at", "tool")  # anything else an adapter sends is drop
 FINDING_FIELDS = ("rule", "outcome", "entity", "source", "detail")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
-# Families in the plan (D9, Stage 6), by evaluator key. Security has no key yet, so it shows
-# as missing until rows with its own key exist.
+# Families in the plan (D9, Stage 6), by evaluator key. Each shows as missing until rows
+# with its key exist.
 PLANNED_FAMILIES = {"price_availability": "Price and availability",
                     "clarification": "Destination and ambiguity", "tool_correctness": "Tool use",
-                    "helpfulness": "Helpfulness"}  # fmt: skip
-PLANNED_WITHOUT_KEY = ("Security",)
+                    "helpfulness": "Helpfulness", "security": "Security"}  # fmt: skip
 
 # table -> allowlisted columns. Turn payloads, email bodies and fingerprints stay out.
 COLUMNS = {
@@ -220,8 +219,7 @@ def _coverage(turns, evaluations) -> dict | None:
     return {
         "root_turns_by_traffic_class": by_class,
         "families": list(families.values()),
-        "planned_without_evaluator": [n for k, n in PLANNED_FAMILIES.items() if k not in families]
-        + list(PLANNED_WITHOUT_KEY),
+        "planned_without_evaluator": [n for k, n in PLANNED_FAMILIES.items() if k not in families],
     }
 
 

@@ -23,6 +23,47 @@ PRODUCER_VERSION = "serve.v1"
 LEASE_S = 300
 SCHEMA_VERSION = 3  # v3: evaluations.coverage_complete. v2: occurrences, evaluator hashes
 MAX_ATTEMPTS = {"critical_eval": 2, "investigate": 1}  # D1. One paid repair per cause.
+# Investigation policy, one place. Human only is an INCIDENT property and is monotonic:
+# once any occurrence needs a human (worker code sets that from the trusted security flag
+# or a definite local security FAIL, never from record text), the whole incident is
+# promoted and no later write may downgrade it. Security is always human only. Its open
+# auto-investigate work turns terminal `blocked_human_only` in the same transaction, and
+# claim, expired-lease reclaim and the controller's context boundary re-check it.
+AUTO_INVESTIGATE_FAMILIES = frozenset({"price_availability"})
+HUMAN_ONLY_REPAIR = frozenset({"needs_human_security"})
+_HUMAN = ",".join(f"'{s}'" for s in sorted(HUMAN_ONLY_REPAIR))  # constant, not caller text
+
+
+def may_investigate(family: str, repair_status: str) -> bool:
+    return family in AUTO_INVESTIGATE_FAMILIES and repair_status not in HUMAN_ONLY_REPAIR
+
+
+def block_human_only(conn, incident_id=None):
+    """Inside a transaction: make queued, retryable or lease-expired investigate jobs of
+    human-only incidents terminal. A running job with a live lease is in flight and is
+    caught at the controller's context boundary instead."""
+    conn.execute(
+        "UPDATE jobs SET status='blocked_human_only', finished_at=?, lease_until=NULL"
+        " WHERE kind='investigate' AND (status IN ('queued','failed_retryable')"
+        " OR (status='running' AND lease_until < ?)) AND incident_id IN (SELECT incident_id"
+        f" FROM incidents WHERE repair_status IN ({_HUMAN}) AND incident_id=coalesce(?,"
+        " incident_id))",
+        (now(), now(), incident_id),
+    )
+
+
+def set_repair_status(conn, incident_id: str, repair_status: str) -> bool:
+    """Inside a transaction: the only way to change an incident's repair_status. Never
+    downgrades a human-only incident. True when the row changed."""
+    return (
+        conn.execute(
+            "UPDATE incidents SET repair_status=?, updated_at=? WHERE incident_id=?"
+            f" AND repair_status NOT IN ({_HUMAN})",
+            (repair_status, now(), incident_id),
+        ).rowcount
+        == 1
+    )
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS turns (
@@ -169,6 +210,8 @@ def claim_job(conn, kind: str):
     lease is reclaimable and its attempt still counts."""
     args = {"now": now(), "lease": now(LEASE_S), "kind": kind, "cap": MAX_ATTEMPTS[kind]}
     with tx(conn):
+        if kind == "investigate":  # same policy for claim and expired-lease reclaim
+            block_human_only(conn)
         return conn.execute(
             "UPDATE jobs SET status='running', attempts=attempts+1, lease_until=:lease,"
             " started_at=:now WHERE job_id = (SELECT job_id FROM jobs WHERE kind=:kind"
@@ -183,6 +226,8 @@ def exhausted_job(conn, kind: str):
     records the terminal outcome. No further paid call is made for it."""
     args = {"now": now(), "kind": kind, "cap": MAX_ATTEMPTS[kind]}
     with tx(conn):
+        if kind == "investigate":
+            block_human_only(conn)
         return conn.execute(
             "UPDATE jobs SET status='failed', finished_at=:now, lease_until=NULL,"
             " last_error_class=coalesce(last_error_class, 'attempts_exhausted')"
@@ -207,7 +252,7 @@ def record_sha256(turn) -> str:
 
 def finish_evaluation(
     conn, job, turn, evaluation: dict, critical: list[dict], email, job_status="succeeded"
-) -> list:
+) -> list:  # job_status None leaves the job as it is
     """Write the evaluation, and for each critical occurrence its incident revision, outbox
     row and (once per cause) investigation job, all in one transaction. `critical` holds
     occurrences {cause_key, rule, rule_version, tool, entity, field, severity,
@@ -226,7 +271,8 @@ def finish_evaluation(
         )  # fmt: skip
         if cur.rowcount == 1:  # a re-run of the same job never adds a second occurrence
             for occurrence in critical:
-                opened += _occurrence(conn, job["ref"], turn, occurrence, email)
+                opened += _occurrence(conn, job["ref"], turn, occurrence, email,
+                                      evaluation["family"])  # fmt: skip
             usage = evaluation["extraction"].get("usage")
             if usage:
                 _usage_rows(conn, "extractor", job["job_id"], [{
@@ -243,7 +289,7 @@ def finish_evaluation(
     return opened
 
 
-def _occurrence(conn, eid, turn, occ, email) -> list:
+def _occurrence(conn, eid, turn, occ, email, family) -> list:
     """One retained occurrence per (event, cause, tool, entity, field, rule). The cause owns
     one incident and one investigation job. Every new occurrence raises the revision and
     queues its own email, so nothing is coalesced. A replay of the same key adds nothing."""
@@ -270,15 +316,23 @@ def _occurrence(conn, eid, turn, occ, email) -> list:
             " WHERE incident_id=?",
             (revision, now(), incident_id),
         )
+        if occ["repair_status"] in HUMAN_ONLY_REPAIR:  # promote the whole incident
+            set_repair_status(conn, incident_id, occ["repair_status"])
+    status = conn.execute(
+        "SELECT repair_status FROM incidents WHERE incident_id=?", (incident_id,)
+    ).fetchone()[0]
+    block_human_only(conn, incident_id)
     conn.execute(
         "INSERT INTO occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (key, eid, incident_id, occ["cause_key"], turn["turn_id"], turn["trace_id"], revision,
          occ["rule"], occ["tool"], occ["entity"], occ["field"],
          json.dumps(occ["evidence"], ensure_ascii=False), now()),
     )  # fmt: skip
-    # One investigation job per cause, queued for the repair stage that does not exist yet.
-    enqueue(conn, "investigate", incident_id, f"{fp}:investigate", incident_id)
-    subject, body = email(incident_id, revision, occ, turn)
+    # One investigation job per cause, only where the policy allows it.
+    if may_investigate(family, status):
+        enqueue(conn, "investigate", incident_id, f"{fp}:investigate", incident_id)
+    # The email states the incident's policy, not just this occurrence's.
+    subject, body = email(incident_id, revision, {**occ, "repair_status": status}, turn)
     conn.execute(
         "INSERT OR IGNORE INTO outbox (dedupe_key, incident_id, revision, message_id, subject,"
         " body, status, next_at, created_at) VALUES (?,?,?,?,?,?,'pending',?,?)",
