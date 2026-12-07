@@ -40,6 +40,8 @@ from feedback_loop import grounding
 ROOT = Path(__file__).resolve().parent.parent
 GRADE_VERSION = "candidate_grade.v2"  # v2: explicit per-row coverage on both sides
 REPEATS = 3
+# One-based, as scripts/v1_baseline.py numbers them. Turn indices stay zero-based.
+REPEAT_IDS = tuple(range(1, REPEATS + 1))
 # The frozen 13-case inventory is evals/v1_cases.json at these exact bytes. A changed case
 # file is a new inventory and a new grade version, never a silent re-baseline.
 CASES_SHA256 = "077bd608befb4ba12e9e8c2e98371fef62f9d4a2052e47664f5287cd4d632249"
@@ -340,10 +342,13 @@ def row_complete(row: dict) -> bool:
 def conversations(rows: list[dict], inv: dict) -> dict:
     """grade rows -> {case_id: {repeat: {"label", "withheld"}}}. A repeat whose turn set is
     not exactly the planned one, with an unknown label or with any incomplete row, becomes
-    MISSING, UNKNOWN or INCOMPLETE."""
+    MISSING, UNKNOWN or INCOMPLETE. A repeat that is not a strict int in REPEAT_IDS (bool
+    included, though Python treats True as 1) is keyed None, which the gate blocks as extra."""
     by = {}
     for r in rows:
-        by.setdefault((r.get("case_id"), r.get("repeat")), []).append(r)
+        repeat = r.get("repeat")
+        repeat = repeat if type(repeat) is int and repeat in REPEAT_IDS else None
+        by.setdefault((r.get("case_id"), repeat), []).append(r)
     out = {}
     for (case_id, repeat), turns in by.items():
         planned = inv.get(case_id, {}).get("turns")
@@ -396,8 +401,8 @@ def paired_gate(base: dict, candidate: dict, inv: dict, target: str | None) -> d
         row = {}
         for side, got in (("base", base), ("candidate", candidate)):
             reps = got.get(case_id, {})
-            labels = [reps.get(i, {}).get("label", "MISSING") for i in range(REPEATS)]
-            if set(reps) - set(range(REPEATS)):
+            labels = [reps.get(i, {}).get("label", "MISSING") for i in REPEAT_IDS]
+            if set(reps) - set(REPEAT_IDS):
                 labels.append("MISSING")
             row[side] = {
                 "passes": labels.count(grounding.PASS),
@@ -486,7 +491,7 @@ def grade_candidate_runs(run_case, extract, inv: dict) -> tuple[dict, dict]:
     cases = {c["case_id"]: c for c in grounding.oracle.CASES["cases"]}
     for case_id in inv:
         case = cases[case_id]
-        for repeat in range(REPEATS):
+        for repeat in REPEAT_IDS:
             try:
                 observations = run_case(case)
             except Exception as exc:  # provider, sandbox, budget: inconclusive

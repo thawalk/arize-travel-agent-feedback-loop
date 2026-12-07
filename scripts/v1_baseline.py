@@ -1021,7 +1021,7 @@ def grade_ax(args, extract=None, run=subprocess.run) -> int:
             continue
         observation, users, span_id = observation_from_spans(spans)
         root = next(s for s in spans if s["name"] == "agent.turn")["attributes"]
-        key = {"case_id": args.case, "repeat": 0, "turn_index": index, "trace_id": trace_id,
+        key = {"case_id": args.case, "repeat": 1, "turn_index": index, "trace_id": trace_id,
                "span_id": span_id}  # fmt: skip
         status = root.get("feedback_loop.privacy.status")
         row = _grade_row(key, manifest, observation, users, extract, status)

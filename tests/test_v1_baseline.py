@@ -433,6 +433,16 @@ def test_log_and_readback_prove_storage_under_versioned_name_and_never_rerun(out
     assert again.calls == []  # verified rows are not sent again
 
 
+def test_grade_ax_rows_use_the_producer_repeat_1(out):
+    """CONTROL: a fake `ax` export, no AX or model call. One trace per turn of one repeat."""
+    root = {"context": {"span_id": "a" * 16}, "attributes": {"output.value": "CONTROL"}}
+    spans = [{"name": "agent.turn", "kind": "CHAIN", "start_time": "1", **root}]
+    fake_ax = lambda argv, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(spans))  # noqa: E731
+    args = SimpleNamespace(case="G16", trace_id=["b" * 32], run_label="ax", extractor="stub")
+    assert cli.grade_ax(args, extract=cli.stub_extract, run=fake_ax) == 0
+    assert [(r["repeat"], r["turn_index"]) for r in rows(out / "ax" / "grades.jsonl")] == [(1, 0)]
+
+
 def test_grade_row_keeps_typed_metadata_and_still_redacts_free_text():
     """Repro: NER turned model claude-opus-5-5 into <PERSON>-opus-5-5 and output_tokens 1640
     into <PHONE_NUMBER>. Typed fields are validated instead, free text is still redacted."""

@@ -234,12 +234,12 @@ def test_g10_target_flows_from_the_verdict_through_dispatch_and_workflow_to_the_
     assert graded["target_case"] == "G10"
 
     inv = cg.inventory()
-    base_reps = {c: {i: {"label": "PASS"} for i in range(3)} for c in inv}
-    base_reps["G10"] = {i: {"label": "FAIL"} for i in range(3)}
-    fixed = {**base_reps, "G10": {i: {"label": "PASS"} for i in range(3)}}
+    base_reps = {c: {i: {"label": "PASS"} for i in (1, 2, 3)} for c in inv}
+    base_reps["G10"] = {i: {"label": "FAIL"} for i in (1, 2, 3)}
+    fixed = {**base_reps, "G10": {i: {"label": "PASS"} for i in (1, 2, 3)}}
     partly = {
         **base_reps,
-        "G10": {0: {"label": "PASS"}, 1: {"label": "PASS"}, 2: {"label": "FAIL"}},
+        "G10": {1: {"label": "PASS"}, 2: {"label": "PASS"}, 3: {"label": "FAIL"}},
     }
     assert cg.paired_gate(base_reps, fixed, inv, env["TARGET_CASE"])["reasons"] == []
     assert cg.paired_gate(base_reps, partly, inv, env["TARGET_CASE"])["reasons"] == [

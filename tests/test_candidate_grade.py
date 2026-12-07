@@ -45,7 +45,7 @@ INV = cg.inventory()
 
 
 def reps(*labels, withheld=()):
-    return {i: {"label": x, "withheld": i in withheld} for i, x in enumerate(labels)}
+    return {i: {"label": x, "withheld": i in withheld} for i, x in enumerate(labels, 1)}
 
 
 def all_pass():
@@ -126,7 +126,7 @@ def test_unknown_or_missing_on_either_side_blocks(side):
 def test_gate_rejects_empty_inventory_extra_cases_refusals_and_unfixed_target():
     assert "inventory_empty_or_drifted" in cg.paired_gate({}, {}, {}, None)["reasons"]
     cand = {**all_pass(), "X1": reps("PASS")}
-    cand["G4"] = reps("PASS", "PASS", "PASS", withheld=(0,))
+    cand["G4"] = reps("PASS", "PASS", "PASS", withheld=(1,))
     cand["G16"] = reps("PASS", "PASS", "FAIL")
     base = {**all_pass(), "G16": reps("FAIL", "FAIL", "FAIL")}
     reasons = cg.paired_gate(base, cand, INV, "G16")["reasons"]
@@ -134,6 +134,64 @@ def test_gate_rejects_empty_inventory_extra_cases_refusals_and_unfixed_target():
         reasons
     )
     assert "target_not_a_dev_case" in cg.paired_gate(all_pass(), all_pass(), INV, "G13")["reasons"]
+
+
+def synthetic_rows(repeats=(1, 2, 3)):
+    """CONTROL complete rows, repeats numbered as scripts/v1_baseline.py does."""
+    return [
+        {"case_id": c, "repeat": r, "turn_index": t, "label": "PASS", "findings": [],
+         "coverage_complete": True, "extraction": {"status": "ok"}}
+        for c, v in INV.items() for r in repeats for t in range(v["turns"])
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "mangle",
+    [
+        None,  # complete one-based: passes
+        lambda rows: [r for r in rows if not (r["case_id"] == "G13" and r["repeat"] == 3)],
+        lambda rows: rows + [r for r in synthetic_rows((0,)) if r["case_id"] == "G13"],
+        lambda rows: rows + [r for r in synthetic_rows((4,)) if r["case_id"] == "G13"],
+        lambda rows: rows + [r for r in rows if r["case_id"] == "G13" and r["repeat"] == 2],
+        lambda rows: [
+            {**r, "repeat": str(r["repeat"])} if r["case_id"] == "G13" else r for r in rows
+        ],
+        lambda rows: [  # JSON true would otherwise collide with repeat 1
+            {**r, "repeat": True} if (r["case_id"], r["repeat"]) == ("G13", 1) else r for r in rows
+        ],
+    ],
+    ids=[
+        "complete",
+        "missing",
+        "extra_zero",
+        "out_of_range",
+        "duplicate",
+        "malformed",
+        "malformed_bool",
+    ],  # fmt: skip
+)
+@pytest.mark.parametrize("side", ["base", "candidate"])
+def test_repeat_ids_are_one_based_and_anything_else_blocks(mangle, side):
+    rows = synthetic_rows()
+    arms = {"base": cg.conversations(rows, INV), "candidate": cg.conversations(rows, INV)}
+    if mangle:
+        arms[side] = cg.conversations(mangle(rows), INV)
+    reasons = cg.paired_gate(arms["base"], arms["candidate"], INV, "G3")["reasons"]
+    assert reasons == ([] if mangle is None else ["inconclusive:G13"])
+
+
+def test_candidate_runner_runs_repeats_1_to_3_never_0(monkeypatch):
+    verdict = grounding.Verdict("PASS", [], "CONTROL")
+    monkeypatch.setattr(grounding, "grade_safely", lambda case, i, obs, ext: verdict)
+    if importlib.util.find_spec("feedback_loop.records") is None:  # slot 3 alone: CONTROL
+        monkeypatch.setattr(cg, "_coverage", control_coverage)
+    convs, staff = cg.grade_candidate_runs(
+        lambda case: [{"reply": "CONTROL"} for _ in case["turns"]],
+        lambda reply, users: grounding.Extraction("ok"), INV,
+    )  # fmt: skip
+    assert {r["repeat"] for r in staff} == {1, 2, 3}
+    assert all(sorted(v) == [1, 2, 3] for v in convs.values())
+    assert cg.paired_gate(convs, convs, INV, "G3")["reasons"] == []
 
 
 # ---------------------------------------------------------------- end to end, CONTROL
@@ -174,7 +232,7 @@ def base_rows(rubric, overrides=None):
         {"case_id": c, "repeat": r, "turn_index": t, "label": "FAIL" if c == "G16" else "PASS",
          "findings": [], "judge_sha256": rubric, "coverage_complete": True,
          "extraction": {"status": "ok"}, **overrides.get((c, r, t), {})}
-        for c, v in INV.items() for r in range(3) for t in range(v["turns"])
+        for c, v in INV.items() for r in cg.REPEAT_IDS for t in range(v["turns"])
     ]  # fmt: skip
 
 
@@ -434,8 +492,8 @@ def test_control_candidate_fail_with_nested_unknown_is_incomplete_not_just_a_fai
 )
 def test_incomplete_row_metadata_blocks(override):
     rubric = grounding.contract()["contract_sha256"]
-    rows = base_rows(rubric, {("G4", 0, 0): override})
-    assert cg.conversations(rows, INV)["G4"][0]["label"] == cg.INCOMPLETE
+    rows = base_rows(rubric, {("G4", 1, 0): override})
+    assert cg.conversations(rows, INV)["G4"][1]["label"] == cg.INCOMPLETE
 
 
 def test_legacy_base_grades_without_coverage_field_are_refused(frozen):
