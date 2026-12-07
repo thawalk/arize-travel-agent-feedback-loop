@@ -170,3 +170,131 @@ def test_traffic_class_header(traced, client, header, status, traffic_class):
         assert roots == [] and stub.requests == []
     else:
         assert [r.attributes["feedback_loop.traffic_class"] for r in roots] == [traffic_class]
+
+
+# Provider-shaped id that spaCy tags PERSON (0.85), so the sanitiser alone masks it.
+PERSON_LIKE_ID = "toolu_01g2sye9b2Rann76dEyTzAeK"
+SECRET_ID = f"toolu_{repro.NAME.replace(' ', '')}4111111111111111"  # provider-shaped
+MULTI_TOOL = [
+    {
+        "content": [
+            repro._tool(PERSON_LIKE_ID, "search_hotels",
+                        {"city": "Paris", "check_in": "2027-01-10", "check_out": "2027-01-12"}),
+            repro._tool(SECRET_ID, "get_weather", {"city": "Atlantis", "date": "2026-06-10"}),
+            repro._tool(f"toolu_{repro.TOKEN}", "create_itinerary",
+                        {"destination": "Paris", "num_days": "three"}),
+            repro._tool("toolu_stub_31", "search_hotels",
+                        {"city": "Paris", "check_in": "2026-06-10", "check_out": "2026-06-14"}),
+        ],
+        "stop_reason": "tool_use",
+    },
+    {"content": [repro._text("Hotel Lumière is $385 per night.")], "stop_reason": "end_turn"},
+]  # fmt: skip
+
+
+def _multi_tool(traced):
+    repro.run(MULTI_TOOL, [["Hotels and weather in Paris please."]], "ci", **traced.kw)
+    spans = traced.exporter.get_finished_spans()
+    root = next(s for s in spans if s.parent is None)
+    tools = sorted((s for s in spans if s.name != "llm.messages.create" and s.parent),
+                   key=lambda s: s.start_time)  # fmt: skip
+    llms = sorted((s for s in spans if s.name == "llm.messages.create"), key=lambda s: s.start_time)
+    return spans, root, tools, llms
+
+
+def test_tool_identity_outcomes_and_fixture_refs_for_multi_tool_turn(traced):
+    from feedback_loop import tracing
+
+    spans, root, tools, llms = _multi_tool(traced)
+    requested = [b["id"] for b in json.loads(llms[0].attributes[Attr.OUTPUT_VALUE])["content"]]
+    results = json.loads(llms[1].attributes[Attr.INPUT_VALUE])[-1]["content"]
+    span_ids = [t.attributes.get(Attr.TOOL_ID) for t in tools]
+    ctx = json.loads(root.attributes["feedback_loop.tool_context"])
+    refs = [c["call_ref"] for c in ctx["calls"]]
+    # Same reference for the model's request, the execution span, the tool_result and
+    # the judge context. The non-provider-shaped id is explicitly unknown, not guessed.
+    assert requested == [r["tool_use_id"] for r in results] == refs
+    assert span_ids[:2] + span_ids[3:] == refs[:2] + refs[3:] and span_ids[2] is None
+    assert refs[2] == "unknown" and all(r.startswith("tc_") for i, r in enumerate(refs) if i != 2)
+    assert len(set(refs)) == 4 and "<PERSON>" not in repro.span_blob(spans)
+    assert [
+        (c["name"], c["outcome"], c["error_kind"], c["result_count"]) for c in ctx["calls"]
+    ] == [
+        ("search_hotels", "ok", None, 0),  # empty list: valid result, not an error
+        ("get_weather", "error", "error_result", None),
+        ("create_itinerary", "error", "raised:ValueError", None),
+        ("search_hotels", "ok", None, 2),
+    ]
+    assert ctx["calls"][3]["arguments"]["city"] == "Paris"
+    assert {h["name"] for h in ctx["calls"][3]["result"]} >= {"Hotel Lumière"}
+    assert [t.attributes["feedback_loop.tool_outcome"] for t in tools] == [
+        "ok", "error", "error", "ok"]  # fmt: skip
+    assert ctx["fixtures"] == tracing.FIXTURES and set(ctx["fixtures"]) == {
+        "flights.json", "hotels.json", "weather.json"}  # fmt: skip
+    assert ctx["offered_tools"]["status"] == "static"
+    assert [t["name"] for t in ctx["offered_tools"]["tools"]] == list(tracing.TOOL_FUNCTIONS)
+    assert ctx["history"] == {"prior_messages": 0, "text_messages": [], "complete": True}
+    record = json.loads(traced.artifact.read_text().splitlines()[0])
+    assert [c.get("outcome") for c in record["calls"] if c["kind"] == "TOOL"] == [
+        "ok", "error", "error", "ok"]  # fmt: skip
+
+
+def test_secrets_in_technical_metadata_never_leak(traced, monkeypatch):
+    import agent.loop
+
+    # The request offers a tools list that differs from the static one and carries a
+    # secret in a description: it is reported by digest only, never rendered.
+    tools = json.loads(json.dumps(agent.loop.TOOLS))
+    tools[0]["description"] += f" Contact {repro.EMAIL} token {repro.TOKEN}."
+    monkeypatch.setattr(agent.loop, "TOOLS", tools)
+    spans, root, _, _ = _multi_tool(traced)
+    blob, artifact = repro.span_blob(spans), traced.artifact.read_text()
+    assert (_hits(blob), _hits(artifact)) == (0, 0)
+    assert "4111111111111111" not in blob and "4111111111111111" not in artifact
+    ctx = json.loads(root.attributes["feedback_loop.tool_context"])
+    assert ctx["offered_tools"]["status"] == "unknown" and "tools" not in ctx["offered_tools"]
+
+
+def test_custom_exception_class_name_never_emitted(traced, monkeypatch):
+    import agent.tools
+
+    secret = type(f"{repro.NAME.replace(' ', '')}4111111111111111", (ValueError,), {})
+    # A module string of "builtins" is not trusted, only type identity is.
+    fake = type("FakeBuiltinCanary", (Exception,), {"__module__": "builtins"})
+
+    def raise_secret(**kwargs):
+        raise secret("x")
+
+    def raise_fake(**kwargs):
+        raise fake("x")
+
+    monkeypatch.setitem(agent.tools.TOOL_FUNCTIONS, "create_itinerary", raise_secret)
+    monkeypatch.setitem(agent.tools.TOOL_FUNCTIONS, "get_weather", raise_fake)
+    spans, root, tools, _ = _multi_tool(traced)
+    blob, artifact = repro.span_blob(spans), traced.artifact.read_text()
+    for value in ("SofiaLindqvist", "4111111111111111", "FakeBuiltinCanary"):
+        assert (value in blob, value in artifact) == (False, False)
+    kinds = [
+        c["error_kind"] for c in json.loads(root.attributes["feedback_loop.tool_context"])["calls"]
+    ]
+    assert kinds == [None, "raised:other", "raised:ValueError", None]
+    assert [t.attributes.get("feedback_loop.tool_error_kind") for t in tools] == kinds
+
+
+def test_tool_context_is_capped_with_explicit_incomplete_status():
+    from feedback_loop import tracing
+
+    turn = tracing._Turn("ci", 0)
+    turn.calls = [{"kind": "LLM", "tools_digest": tracing._STATIC_TOOLS_DIGEST, "n_messages": 3}]
+    turn.calls += [
+        {"kind": "TOOL", "name": "search_hotels", "outcome": "ok", "result_count": 0}
+    ] * 80
+    long = "Hotel Lumière $385 " * 2000
+    history = [{"role": "user", "content": long}, {"role": "assistant", "content": "Ok."},
+               {"role": "user", "content": "And now?"}]  # fmt: skip
+    blob = tracing._tool_context(turn, True, history, 3, [], [])
+    ctx = json.loads(blob)
+    assert len(blob) <= tracing.TOOL_CONTEXT_LIMIT
+    assert (ctx["status"], ctx["reason"]) == ("incomplete", "context_over_limit")
+    assert ctx["history"]["complete"] is False and ctx["calls_complete"] is False
+    assert ctx["tool_calls"] == 80 and history[0]["content"] == long

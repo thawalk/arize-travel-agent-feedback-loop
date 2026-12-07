@@ -22,10 +22,32 @@ completed without its turn being stored (lost-before-ack, not lost-after-ack).
 
 Span names are fixed: `agent.turn`, `llm.messages.create`, and a tool name only when it
 is one of the starter's four tools, otherwise `tool.unknown`.
+
+Technical metadata boundary: values a tool-correctness judge needs that are not free
+text (call identity, tool name, outcome, error kind, result count, offered-tool and
+fixture digests) are never taken from the sanitiser's output. Each comes from a trusted
+runtime source, is checked against its expected shape, and is otherwise `unknown`:
+- call_ref: `tc_` + HMAC-SHA256(per-process key, provider tool_use id)[:24]. Written over
+  both `tool_use.id` and `tool_result.tool_use_id` in the sanitised copy and onto the
+  TOOL span as `tool.id`, so model request, execution and result share one reference.
+  Only ids shaped like a provider id are mapped. The provider messages are untouched.
+- outcome: `ok`, `error` or `exception`, with error_kind `unknown_tool`, `error_result`
+  or `raised:<category>`. An empty list is `ok` with result_count 0. The category comes
+  from `ERROR_CATEGORIES`, matched by built-in type identity along the exception's MRO,
+  else `other`. Exception `__name__`/`__module__` strings are never emitted for tool
+  errors: they are code-controlled free text, and a shape check is not a privacy gate.
+- offered tools: sha256 of the request's `tools`. Schemas are shown only when it equals
+  the static `agent.tools.TOOLS`, which went through the privacy gate once at start-up.
+- fixtures: sha256 of the public data/*.json files the tools read.
+Arguments, results and history in `feedback_loop.tool_context` are the sanitised payload.
+The context is at most TOOL_CONTEXT_LIMIT characters. When the full evidence is larger,
+it is replaced by an envelope with `status: incomplete`, a `reason`, and technical
+fields only, so a judge can tell it cannot fully score that turn.
 """
 
 import contextvars
 import functools
+import hashlib
 import hmac
 import json
 import logging
@@ -43,8 +65,9 @@ from starlette.concurrency import run_in_threadpool
 
 import agent.api
 import agent.loop
+from agent.config import DATA_DIR
 from agent.prompt import SYSTEM_PROMPT
-from agent.tools import TOOL_FUNCTIONS
+from agent.tools import TOOL_FUNCTIONS, TOOLS
 from feedback_loop import privacy
 
 log = logging.getLogger(__name__)
@@ -66,6 +89,32 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 _SESSION_KEY = secrets.token_bytes(32)
 _current = contextvars.ContextVar("feedback_loop_turn", default=None)
 JSON = "application/json"
+_PROVIDER_TOOL_ID = re.compile(r"toolu_[A-Za-z0-9_]{1,64}")
+# Closed category set for tool exceptions, matched by type identity, never by name.
+ERROR_CATEGORIES = {
+    ValueError: "ValueError", TypeError: "TypeError", KeyError: "KeyError",
+    IndexError: "IndexError", LookupError: "LookupError", AttributeError: "AttributeError",
+    ZeroDivisionError: "ZeroDivisionError", ArithmeticError: "ArithmeticError",
+    RecursionError: "RecursionError", NotImplementedError: "NotImplementedError",
+    RuntimeError: "RuntimeError", TimeoutError: "TimeoutError", OSError: "OSError",
+    AssertionError: "AssertionError",
+}  # fmt: skip
+MAX_ENVELOPE_CALLS = 50  # keeps the incomplete envelope far below TOOL_CONTEXT_LIMIT
+TOOL_CONTEXT_LIMIT = 16_000  # characters of the root `feedback_loop.tool_context` JSON
+HISTORY_LIMIT = 10  # most recent prior text messages included in the tool context
+FIXTURES = {
+    name: "sha256:" + hashlib.sha256((DATA_DIR / name).read_bytes()).hexdigest()
+    for name in ("flights.json", "hotels.json", "weather.json")
+}
+
+
+def _digest(value) -> str:
+    blob = json.dumps(_plain(value), sort_keys=True, ensure_ascii=False).encode()
+    return "sha256:" + hashlib.sha256(blob).hexdigest()
+
+
+_STATIC_TOOLS_DIGEST = None  # set by instrument()
+_STATIC_TOOLS_SAFE = None  # sanitised TOOLS, or None if the privacy gate failed
 
 
 @dataclass
@@ -97,6 +146,13 @@ def _session_id(conversation_id):
     return "hmac-" + digest[:32]
 
 
+def _call_ref(raw_id):
+    """Keyed hash of a provider tool_use id, or None when the id is not provider-shaped."""
+    if not isinstance(raw_id, str) or not _PROVIDER_TOOL_ID.fullmatch(raw_id):
+        return None
+    return "tc_" + hmac.new(_SESSION_KEY, raw_id.encode(), "sha256").hexdigest()[:24]
+
+
 def _wrap_create(create):
     @functools.wraps(create)
     def traced_create(*args, **kwargs):
@@ -109,6 +165,7 @@ def _wrap_create(create):
             "start_ns": time.time_ns(),
             "n_messages": len(messages) if isinstance(messages, list) else 0,
             "requested_model": str(kwargs.get("model")),
+            "tools_digest": _digest(kwargs.get("tools")) if "tools" in kwargs else None,
         }
         turn.messages = messages
         turn.calls.append(call)
@@ -145,15 +202,70 @@ def _wrap_tool(execute_tool):
         try:
             result = execute_tool(name, tool_input)
         except Exception as exc:
-            call["error_class"] = type(exc).__name__
+            call["error_class"] = _error_category(exc)
+            call.update(outcome="exception", error_kind="raised:" + call["error_class"])
             raise
         finally:
             call["end_ns"] = time.time_ns()
         call["tool_error"] = isinstance(result, dict) and "error" in result
+        call.update(_outcome(call, result))
         return result
 
     traced_execute_tool._feedback_loop = True
     return traced_execute_tool
+
+
+def _error_category(exc: BaseException) -> str:
+    return next((ERROR_CATEGORIES[t] for t in type(exc).__mro__ if t in ERROR_CATEGORIES), "other")
+
+
+def _wrap_fn(fn):
+    """Records the class of an exception that `execute_tool` will swallow into
+    {"error": str(e)}, so a raised exception and a tool-reported error stay distinct."""
+
+    @functools.wraps(fn)
+    def traced_fn(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            turn = _current.get()
+            if turn is not None and turn.calls and turn.calls[-1]["kind"] == "TOOL":
+                turn.calls[-1]["raised"] = _error_category(exc)
+            raise
+
+    traced_fn._feedback_loop = True
+    return traced_fn
+
+
+def _outcome(call: dict, result) -> dict:
+    if call["name"] not in TOOL_FUNCTIONS:
+        return {"outcome": "error", "error_kind": "unknown_tool", "result_count": None}
+    if "raised" in call:
+        return {"outcome": "error", "error_kind": "raised:" + call["raised"], "result_count": None}
+    if isinstance(result, dict) and "error" in result:
+        return {"outcome": "error", "error_kind": "error_result", "result_count": None}
+    if isinstance(result, list):  # an empty list is a valid result, not an error
+        return {"outcome": "ok", "error_kind": None, "result_count": len(result)}
+    if isinstance(result, dict):
+        return {"outcome": "ok", "error_kind": None, "result_count": None}
+    return {"outcome": "unknown", "error_kind": None, "result_count": None}
+
+
+def _apply_call_refs(raw_messages: list, safe_messages: list) -> None:
+    """Overwrite tool ids in the sanitised copy with call_refs computed from the raw
+    ids. The sanitiser keeps list and block structure, so the two walk in step. A raw
+    id that is not provider-shaped becomes `unknown`, never a sanitiser guess."""
+    for raw, safe in zip(raw_messages, safe_messages, strict=False):
+        raw_blocks = raw.get("content") if isinstance(raw, dict) else None
+        safe_blocks = safe.get("content") if isinstance(safe, dict) else None
+        if not isinstance(raw_blocks, list) or not isinstance(safe_blocks, list):
+            continue
+        for rb, sb in zip(raw_blocks, safe_blocks, strict=False):
+            if not isinstance(rb, dict) or not isinstance(sb, dict):
+                continue
+            key = {"tool_use": "id", "tool_result": "tool_use_id"}.get(rb.get("type"))
+            if key and key in sb:
+                sb[key] = _call_ref(rb.get(key)) or "unknown"
 
 
 def _tool_blocks(messages: list, start: int):
@@ -261,6 +373,8 @@ class TracedChat:
         if error is not None:
             raw["error"] = f"{type(error).__name__}: {error}"
         safe = privacy.process_turn(raw, system_prompt=SYSTEM_PROMPT)
+        if safe.status == "ok":
+            _apply_call_refs(raw["messages"], safe.payload["messages"])
         del raw
         session_id = _session_id(
             reply_body.get("conversation_id") or request.get("conversation_id")
@@ -336,14 +450,16 @@ class TracedChat:
             attrs["exception.type"] = type(error).__name__
             if ok:
                 attrs["exception.message"] = payload["error"]
+        llm_calls = [c for c in turn.calls if c["kind"] == "LLM"]
+        start = llm_calls[0]["n_messages"] if llm_calls else len(messages)
+        uses, results = _tool_blocks(messages, start)
+        attrs["feedback_loop.tool_context"] = _tool_context(
+            turn, ok, messages, start, uses, results
+        )
         root = self.tracer.start_span("agent.turn", start_time=turn.start_ns, attributes=attrs)
         if error is not None or (status or 0) >= 500:
             root.set_status(Status(StatusCode.ERROR))
         parent = trace.set_span_in_context(root)
-
-        llm_calls = [c for c in turn.calls if c["kind"] == "LLM"]
-        start = llm_calls[0]["n_messages"] if llm_calls else len(messages)
-        uses, results = _tool_blocks(messages, start)
         tool_index = 0
         for call in turn.calls:
             if call["kind"] == "LLM":
@@ -399,7 +515,14 @@ def _tool_attrs(call: dict, use, result) -> tuple[str, dict]:
         Attr.OPENINFERENCE_SPAN_KIND: Kind.TOOL.value,
         Attr.TOOL_NAME: known or "unknown",
         "feedback_loop.tool_error": bool(call.get("tool_error")),
+        "feedback_loop.tool_outcome": call.get("outcome", "unknown"),
     }
+    if call.get("error_kind"):
+        attrs["feedback_loop.tool_error_kind"] = call["error_kind"]
+    if call.get("result_count") is not None:
+        attrs["feedback_loop.tool_result_count"] = call["result_count"]
+    if use is not None and str(use.get("id", "")).startswith("tc_"):
+        attrs[Attr.TOOL_ID] = use["id"]
     if use is not None:
         attrs[Attr.INPUT_VALUE] = json.dumps(use.get("input"), ensure_ascii=False)
         attrs[Attr.INPUT_MIME_TYPE] = JSON
@@ -409,8 +532,91 @@ def _tool_attrs(call: dict, use, result) -> tuple[str, dict]:
     return known or "tool.unknown", attrs
 
 
+def _text_only(message: dict):
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = [b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        return "\n".join(texts) if texts else None
+    return None
+
+
+def _tool_context(turn: _Turn, ok: bool, messages: list, start: int, uses, results) -> str:
+    """Bounded JSON for a native tool-correctness judge. Free text is the sanitised
+    payload only. Missing evidence is `unknown` or null, never inferred."""
+    digests = {c.get("tools_digest") for c in turn.calls if c["kind"] == "LLM"}
+    if not digests:
+        offered = {"status": "no_llm_call"}
+    elif digests != {_STATIC_TOOLS_DIGEST} or _STATIC_TOOLS_SAFE is None:
+        offered = {"status": "unknown", "digests": sorted(d or "none" for d in digests)}
+    else:
+        offered = {"status": "static", "digest": _STATIC_TOOLS_DIGEST, "tools": _STATIC_TOOLS_SAFE}
+    calls = []
+    for i, call in enumerate(c for c in turn.calls if c["kind"] == "TOOL"):
+        use = uses[i] if ok and i < len(uses) else None
+        result = results[i] if ok and i < len(results) else None
+        name = call["name"] if call["name"] in TOOL_FUNCTIONS else "unknown"
+        aligned = use is not None and use.get("name") == call["name"]
+        ref = use.get("id") if aligned else None
+        content = result.get("content") if result else None
+        try:
+            content = json.loads(content) if isinstance(content, str) else None
+        except ValueError:
+            pass  # a sanitised string that is no longer JSON stays as text
+        calls.append(
+            {
+                "call_ref": ref if str(ref).startswith("tc_") else "unknown",
+                "name": name,
+                "arguments": use.get("input") if aligned else None,
+                "result": content if aligned else None,
+                "outcome": call.get("outcome", "unknown"),
+                "error_kind": call.get("error_kind"),
+                "result_count": call.get("result_count"),
+            }
+        )
+    # messages[:start] ends with this turn's user message, which is the root input.
+    prior = [m for m in messages[: max(start - 1, 0)] if isinstance(m, dict)] if ok else []
+    texts = [{"role": m.get("role"), "text": t} for m in prior if (t := _text_only(m))]
+    context = {
+        "version": 1,
+        "status": "complete",
+        "reason": None,
+        "privacy_ok": ok,
+        "offered_tools": offered,
+        "fixtures": FIXTURES,
+        "history": {
+            "prior_messages": len(prior) if ok else "unknown",
+            "text_messages": texts[-HISTORY_LIMIT:],
+            "complete": ok and len(texts) <= HISTORY_LIMIT,
+        },
+        "calls": calls,
+    }
+    blob = json.dumps(context, ensure_ascii=False)
+    if len(blob) <= TOOL_CONTEXT_LIMIT:
+        return blob
+    # Technical fields only: each is short and fixed-shape, and at most
+    # MAX_ENVELOPE_CALLS calls are listed, so this stays under the limit.
+    technical = ("call_ref", "name", "outcome", "error_kind", "result_count")
+    return json.dumps(
+        {
+            "version": 1,
+            "status": "incomplete",
+            "reason": "context_over_limit",
+            "privacy_ok": ok,
+            "offered_tools": {"status": offered["status"]},
+            "fixtures": FIXTURES,
+            "history": {"prior_messages": context["history"]["prior_messages"], "complete": False},
+            "tool_calls": len(calls),
+            "calls": [{k: c[k] for k in technical} for c in calls[:MAX_ENVELOPE_CALLS]],
+            "calls_complete": len(calls) <= MAX_ENVELOPE_CALLS,
+        },
+        ensure_ascii=False,
+    )
+
+
 def _call_summary(call: dict) -> dict:
-    summary = {k: v for k, v in call.items() if k not in ("start_ns", "end_ns", "name")}
+    summary = {k: v for k, v in call.items() if k not in ("start_ns", "end_ns", "name", "raised")}
     if call["kind"] == "TOOL":
         summary["name"] = call["name"] if call["name"] in TOOL_FUNCTIONS else "unknown"
     summary["duration_ms"] = round((call["end_ns"] - call["start_ns"]) / 1e6, 1)
@@ -448,6 +654,15 @@ def instrument(
         messages.create = _wrap_create(messages.create)
     if not hasattr(agent.loop.execute_tool, "_feedback_loop"):
         agent.loop.execute_tool = _wrap_tool(agent.loop.execute_tool)
+    for name, fn in TOOL_FUNCTIONS.items():
+        if not hasattr(fn, "_feedback_loop"):
+            TOOL_FUNCTIONS[name] = _wrap_fn(fn)
+    global _STATIC_TOOLS_DIGEST, _STATIC_TOOLS_SAFE
+    _STATIC_TOOLS_DIGEST = _digest(TOOLS)
+    try:  # descriptions are free text: the same gate as every other payload
+        _STATIC_TOOLS_SAFE = privacy.sanitise_payload({"tools": TOOLS})["tools"]
+    except privacy.PrivacyError:
+        _STATIC_TOOLS_SAFE = None
     return TracedChat(
         agent.api.app,
         tracer_provider.get_tracer(__name__),
