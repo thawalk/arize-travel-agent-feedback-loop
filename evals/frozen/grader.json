@@ -1,23 +1,15 @@
 {
   "kind": "frozen_grader",
-  "grader_version": "price_availability_v1@6fa1799bc450+human_adjudication.scope.2",
-  "rubric_sha256": "6fa1799bc450895a788fcc9a3d0da164573eb97a793c2367da240dd9021d8be7",
+  "grader_version": "price_availability_v1@38e1963d9f87+contract.v2",
+  "rubric_sha256": "38e1963d9f87f3dfc1cad04d04f6fb9f5f90989dd9dc5eec456c1ec525eb3502",
   "provider": "anthropic",
   "agent_model": "claude-haiku-4-5",
-  "extractor": {
-    "model": "claude-opus-5-5",
-    "effort": "high",
-    "max_retries": 0,
-    "prompt_sha256": "ecbcb2ea57b0136e2c11b4898bb4aab4195bbcd1e816352c39028a51e65c9cb2",
-    "schema_sha256": "53ca685e9c0903659c397cac515526984a3efd08923fa115afb101931ec33ad4"
-  },
   "base_grades": {
-    "grade_sha256": "c0b6f94e91225307d3db1095e1c28aa3a9340d1513071c3e9997bc4b26a25c30",
-    "source_commit": "66caeb433679831e67ea32d2768a4b8b9c43369e",
-    "run_label": "grade-opus-6fa1799b-cached-d8-66caeb4-20261207-human-derived-scope2"
+    "grade_sha256": "303564ef343450e5b4f84981ebed4bb0c2e5b5eb67e8b4b59b64901e2a09eede",
+    "source_commit": "7b2c082e6f788c9d15ca945e9eee44ced708a1ce"
   },
   "accepted_by": "Tharun (project operator, controlled-demo freeze authorized)",
   "approval_scope": "controlled_demo",
-  "not": "project proxy approval for a controlled demo, not customer acceptance and not a validated overall judge accuracy. Last-night-inclusive stays and the 5% approximate tolerance are project defaults, not customer rulings.",
-  "frozen_sha256": "5c4c6d3e399dddc5f97e9010802fd4b56cc6ab49d9cc10536acb2fcf0a6a5369"
+  "not": "project proxy approval for a controlled demo, not customer acceptance or validated judge accuracy",
+  "frozen_sha256": "787e2c5d3b4d36ed95e573557bf9cec1caf6949bc5c5947c9fb40d6702d6d09c"
 }

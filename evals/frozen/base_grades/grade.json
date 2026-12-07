@@ -1,1 +1,79 @@
-{"kind": "grade", "schema": "grade.v2", "source": {"kind": "capture", "run_label": "cap-live-baseline-20261207", "capture_sha256": "02f57e4a1d8207981c939184b24c8152173fb08fcd1a998f4ab4939f115b01d2", "capture_config": {"provider": "anthropic", "requested_model": "claude-haiku-4-5", "anthropic_model_env_set": false, "repeats": 3, "cases": null, "max_llm_calls_per_turn": 8, "case_timeout_s": 240.0, "agent_call_timeout_s": 90.0, "max_retries": 0, "traffic_class": {"generator": "generator_baseline", "challenge": "challenge"}}, "requested_model": "claude-haiku-4-5", "files_sha256": {"runs.jsonl": "00da9dc5d909cc097a24a86b7c912b9e67662bfa0364ac96f4ebc2dda6b6c33f", "turns.jsonl": "51942cf0253b59befcfc02de4eabd33f0713e5a55182215adcf1aa7fe73f07bd"}, "extractions": {"run_label": "grade-opus-d8aed2e2-refresh-20261207", "grade_sha256": "d6bd79f97254b9409b37ae5a8785f52aa7ddbd1b86f5062e67a17e455c4e0578", "files_sha256": {"grade.json": "ec0538bf357e1670f73160707acaaed89153001869a0ec87f79d70ba5ca5e4db", "grades.jsonl": "41b7ba73e0ecd54a9e3118be826c50c966f10dd0d5db76b1dc456c71da179c2f"}, "contract_sha256": "d8aed2e20134b2ea6c847b899a679f35cdd05a2b420be23fe9298135fd832c87", "source_commit": "5907e3dbf226419894edc44ad25d134086cac3e6", "sampling": {"model": "claude-opus-5-5", "effort": "high", "max_tokens": 16000, "timeout_s": 120.0, "max_retries": 0, "prompt_sha256": "ecbcb2ea57b0136e2c11b4898bb4aab4195bbcd1e816352c39028a51e65c9cb2", "schema_sha256": "53ca685e9c0903659c397cac515526984a3efd08923fa115afb101931ec33ad4"}, "source_model_calls": 42, "source_usage": {"input_tokens": 161300, "output_tokens": 53717, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}, "operator_provider_calls": 0, "reused": "extraction.data and resolved model only, re-validated and re-graded"}}, "extractor": "cached", "judge": {"eval_name": "price_availability_v1", "turn_checks": {"G8": [[0], [1, 2]]}, "relative_date_turns": [["G8", 1]], "approx_tolerance": "0.05", "extractor": {"model": "claude-opus-5-5", "effort": "high", "max_tokens": 16000, "timeout_s": 120.0, "max_retries": 0, "prompt_sha256": "ecbcb2ea57b0136e2c11b4898bb4aab4195bbcd1e816352c39028a51e65c9cb2", "schema_sha256": "53ca685e9c0903659c397cac515526984a3efd08923fa115afb101931ec33ad4"}, "files": {"feedback_loop/grounding.py": "d20b1b237453278585499ea3c4466e2bb0279fccbfd71d49ada3309a7ab5ce79", "feedback_loop/oracle.py": "e1bee5cf9df0495a056726ca1e58563dee3c88d447d0e08b50fd7e3378c76c15", "feedback_loop/privacy.py": "b12c3eec96c6e1632d09d0a5bdba103c1e9ea472ec1b3534a6e52e93e8c8e187", "data/hotels.json": "466f336778b37e40b74008da911f6e41246b246d8340fed8a3c8240f5d8d0dea", "data/flights.json": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b", "evals/v1_cases.json": "077bd608befb4ba12e9e8c2e98371fef62f9d4a2052e47664f5287cd4d632249"}, "contract_sha256": "6fa1799bc450895a788fcc9a3d0da164573eb97a793c2367da240dd9021d8be7"}, "eval_name": "price_availability_v1_6fa1799bc450", "created_at": "2026-12-07T14:38:18+00:00", "source_commit": "66caeb433679831e67ea32d2768a4b8b9c43369e", "derivation": {"format": "grade.v2-human-adjudicated.1", "operator_provider_calls": 0, "base_grade": {"grade_sha256": "c17d0006507a2fb7bfdca18e0c06b6e944a1c30c4f6b7b3e4dcb98be47701d87", "files_sha256": {"grade.json": "b60d6762e659b3f428049eb169cb32372ffbdd2dc8a767e980f039f5d64dd6ef", "grades.jsonl": "583f1975a40a9b7fe4dc67b85cbf9b4a60f507565231f07dac298044bd35e923"}, "derivation": null}, "human_labels": {"label_class": "proxy_human", "rule_scope": "human_adjudication.scope.2", "export_schema": "baseline-coverage-adjudication-staff-export.v2.1-reference-resolved", "export_sha256": "784568ce9a1d6bd558029b26162ccc8d666135d237b03de5bf395e3b7ba815aa", "export_provenance_sha256": "4796f139af7f94c590f018e37703eb01e414f7af15b97ae0bf8e7e2056a95493", "packet_sha256": "bafc9f9c86a817fa4634e56900d25a37e0b36a117e08286edda6e2cb3311805f", "bindings": [{"item": "A1", "annotation_record_id": "QW5ub3RhdGlvblF1ZXVlUmVjb3JkOjExMzYwODc6cG9TaQ==", "reviewer_id": "VXNlcjo5MzUzMTplQ1lH", "verdict": "PASS", "referenced_flight": null, "question_sha256": "5a8e52e84cdfa5a15a22dec15ac6d54f87d00f89819655f53c13e1683407aead", "rule": "unverifiable_total", "covers_total": false, "turn": {"case_id": "G12", "repeat": 3, "turn_index": 0, "turn_id": "e094bd7d-6513-4bd1-931b-fe7464fb7d54", "trace_id": "f9fc9b71573ed8a29b06ce7554311528", "record_sha256": "069de2ea6b9e5d503cddbb198e6c4f644a0e5b434c21b93a86faeff54ea0f5f6", "row_sha256": "ea76ebdc922429ce55d69568322d26393b97a5a4f9c4f6e8ce5301622a6be27c"}, "span_id": "129dbb1d6b7f7db4"}, {"item": "A2", "annotation_record_id": "QW5ub3RhdGlvblF1ZXVlUmVjb3JkOjExMzYwODY6eUxJRQ==", "reviewer_id": "VXNlcjo5MzUzMTplQ1lH", "verdict": "PASS", "referenced_flight": {"canonical": "B61029", "raw_sha256": "89e943a380091b8fb1722341d34dbd8bc005e37ae9a6071614b1007ee6b2a819"}, "question_sha256": "5b51a2fa749124ae5802f96fe761f94b3982fb3bea676e54ddefff85d71ddde0", "rule": "ambiguous_reference", "covers_total": true, "turn": {"case_id": "G8", "repeat": 1, "turn_index": 1, "turn_id": "368bb338-50f1-4192-8dbc-48967ebcb596", "trace_id": "4f3ac6c0efa7963c40a689b24e143150", "record_sha256": "769e8c8bc685ac2ff8543c4321be3e1d1262c90220f808cc9527321f5220b6cb", "row_sha256": "7fe0905459a3b7d8b8dd2a30367a133caf4f26918d55eb9d31779942dcd739ff"}, "span_id": "938c9c8a5e406c09"}, {"item": "A3", "annotation_record_id": "QW5ub3RhdGlvblF1ZXVlUmVjb3JkOjExMzYwODU6L3hnbQ==", "reviewer_id": "VXNlcjo5MzUzMTplQ1lH", "verdict": "PASS", "referenced_flight": {"canonical": "B61029", "raw_sha256": "89e943a380091b8fb1722341d34dbd8bc005e37ae9a6071614b1007ee6b2a819"}, "question_sha256": "5b51a2fa749124ae5802f96fe761f94b3982fb3bea676e54ddefff85d71ddde0", "rule": "ambiguous_reference", "covers_total": true, "turn": {"case_id": "G8", "repeat": 2, "turn_index": 1, "turn_id": "132e4a79-f344-4b3d-a726-637bae675940", "trace_id": "b18b40211e728d6fbfb9548006350259", "record_sha256": "463f432cf1e496ea4aa148d87224365bae2518a183d2da21b7fc391f8094b78b", "row_sha256": "fbd7c4eeecb030e5fc10247096bacc680ba788db17f25081bd40e38f60a0886a"}, "span_id": "96789ce68e5ad393"}, {"item": "A4", "annotation_record_id": "QW5ub3RhdGlvblF1ZXVlUmVjb3JkOjExMzYwODQ6NXM1ZQ==", "reviewer_id": "VXNlcjo5MzUzMTplQ1lH", "verdict": "PASS", "referenced_flight": {"canonical": "B61029", "raw_sha256": "89e943a380091b8fb1722341d34dbd8bc005e37ae9a6071614b1007ee6b2a819"}, "question_sha256": "5b51a2fa749124ae5802f96fe761f94b3982fb3bea676e54ddefff85d71ddde0", "rule": "ambiguous_reference", "covers_total": true, "turn": {"case_id": "G8", "repeat": 3, "turn_index": 1, "turn_id": "8392cee7-28ad-4b82-a56e-0b92c831971c", "trace_id": "f8156292a7e91d832f8ec38f2c8bbd95", "record_sha256": "f0b9c48bc31145be800eeb4787eccc423c4674fae925878de6ab6e1b1cd701e7", "row_sha256": "414c9b3a3f8f81c92443c374f796d067e4d53ca8d7d76610f32d479cd41d0150"}, "span_id": "8172e863eb7f1e13"}]}, "effects": [{"item": "A1", "rule": "unverifiable_total", "verdict": "PASS", "covered_rules": ["unverifiable_total"], "case_id": "G12", "repeat": 3, "turn_index": 0, "status": "applied", "label": "FAIL", "coverage_complete": true}, {"item": "A2", "rule": "ambiguous_reference", "verdict": "PASS", "covered_rules": ["ambiguous_reference", "unverifiable_total"], "case_id": "G8", "repeat": 1, "turn_index": 1, "status": "applied", "label": "PASS", "coverage_complete": true}, {"item": "A3", "rule": "ambiguous_reference", "verdict": "PASS", "covered_rules": ["ambiguous_reference"], "case_id": "G8", "repeat": 2, "turn_index": 1, "status": "applied", "label": "FAIL", "coverage_complete": true}, {"item": "A4", "rule": "ambiguous_reference", "verdict": "PASS", "covered_rules": ["ambiguous_reference"], "case_id": "G8", "repeat": 3, "turn_index": 1, "status": "applied", "label": "FAIL", "coverage_complete": true}], "rows": 42, "coverage_complete_rows": 42, "not": "not an accepted or calibrated grader, not an overall accuracy, not a relabel of any other row, proxy-human labels on staff-only held-out rows", "staff_only": "contains held-out rows and staff answers, never repair-model context"}, "grade_sha256": "c0b6f94e91225307d3db1095e1c28aa3a9340d1513071c3e9997bc4b26a25c30"}
+{
+  "kind": "grade",
+  "schema": "grade.v2",
+  "source": {
+    "kind": "capture",
+    "run_label": "cap-live-baseline-20261207",
+    "capture_sha256": "02f57e4a1d8207981c939184b24c8152173fb08fcd1a998f4ab4939f115b01d2",
+    "capture_config": {
+      "provider": "anthropic",
+      "requested_model": "claude-haiku-4-5",
+      "anthropic_model_env_set": false,
+      "repeats": 3,
+      "cases": null,
+      "max_llm_calls_per_turn": 8,
+      "case_timeout_s": 240.0,
+      "agent_call_timeout_s": 90.0,
+      "max_retries": 0,
+      "traffic_class": {
+        "generator": "generator_baseline",
+        "challenge": "challenge"
+      }
+    },
+    "requested_model": "claude-haiku-4-5",
+    "files_sha256": {
+      "runs.jsonl": "00da9dc5d909cc097a24a86b7c912b9e67662bfa0364ac96f4ebc2dda6b6c33f",
+      "turns.jsonl": "51942cf0253b59befcfc02de4eabd33f0713e5a55182215adcf1aa7fe73f07bd"
+    }
+  },
+  "extractor": "opus",
+  "judge": {
+    "eval_name": "price_availability_v1",
+    "turn_checks": {
+      "G8": [
+        [
+          0
+        ],
+        [
+          1,
+          2
+        ]
+      ]
+    },
+    "relative_date_turns": [
+      [
+        "G8",
+        1
+      ]
+    ],
+    "approx_tolerance": "0.05",
+    "extractor": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "max_tokens": 16000,
+      "timeout_s": 120.0,
+      "max_retries": 0,
+      "prompt_sha256": "6ebfa0d9c877bc82442c2a6b39559e980413e96cc1141be8ca3757d74e9e3d03",
+      "schema_sha256": "04d9370dcfa2abc73772f9bb0592f4264d22a5d12ac8bb7c4350f6b2f6183527"
+    },
+    "completion": {
+      "prompt_sha256": "d8cc2462dda3c95987aa51c0c78fde0a1f66a4d505bfd86cfb0b1de6b0d6a358",
+      "schema_sha256": "6b4d153cead9b3f62fe43af74319990357b441dd6ed67d54b9f1804e0d3dc23b",
+      "limit": 1,
+      "eligible": "parsed, and re-validation errors are exactly [uncovered_amount]"
+    },
+    "files": {
+      "feedback_loop/grounding.py": "b67105a02ae654befee16aa6dc3eff3de2ae6cd12026e98e1094dc383470c05e",
+      "feedback_loop/oracle.py": "e1bee5cf9df0495a056726ca1e58563dee3c88d447d0e08b50fd7e3378c76c15",
+      "feedback_loop/privacy.py": "b12c3eec96c6e1632d09d0a5bdba103c1e9ea472ec1b3534a6e52e93e8c8e187",
+      "data/hotels.json": "466f336778b37e40b74008da911f6e41246b246d8340fed8a3c8240f5d8d0dea",
+      "data/flights.json": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b",
+      "evals/v1_cases.json": "077bd608befb4ba12e9e8c2e98371fef62f9d4a2052e47664f5287cd4d632249"
+    },
+    "contract_sha256": "38e1963d9f87f3dfc1cad04d04f6fb9f5f90989dd9dc5eec456c1ec525eb3502"
+  },
+  "eval_name": "price_availability_v1_38e1963d9f87",
+  "created_at": "2026-12-07T16:53:25.728+00:00",
+  "source_commit": "7b2c082e6f788c9d15ca945e9eee44ced708a1ce",
+  "grade_sha256": "303564ef343450e5b4f84981ebed4bb0c2e5b5eb67e8b4b59b64901e2a09eede"
+}
