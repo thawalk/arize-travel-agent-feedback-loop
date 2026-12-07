@@ -1,0 +1,72 @@
+{
+ "_note": "Field subsets of actual saved AX exports (DEV traffic, 2026-12-07). source_span: ax spans export --span-id 40e6dab606cb5ce2 (G10). eval_trace: Eval Traces judge row for G17 helpfulness. g10_spans: tool_context and TOOL span of the G10 capture. Prompts and human annotations are not included.",
+ "source_span": {
+  "context": {
+   "trace_id": "1236c1f360690b95eee6f8215ea441a9",
+   "span_id": "40e6dab606cb5ce2"
+  },
+  "evaluations": [
+   {
+    "name": "tool_correctness_v1_dev",
+    "score": 1,
+    "label": "correct",
+    "explanation": "The single search_flights call (tc_f7ae72b201b3e59d655b2ea5) used origin Tokyo, destination Los Angeles and date 2026-05-02, which matches the request and includes all required fields. It returned ok with one result, and the reply accurately presents its flight number, times and price. The reply's added remarks, such as 'direct flight' and the expansion of the masked airline name, are minor embellishments not taken from the result, but they do not contradict the call outcome.",
+    "metadata": {
+     "evaluator_id": "RXZhbHVhdG9yOjIzMDkzOklabEM=",
+     "evaluator_version_id": "RXZhbHVhdG9yVmVyc2lvbjo0NDMzNTpjcmVu",
+     "run_id": "VGVtcGxhdGVFdmFsdWF0aW9uVGFza1J1bjoyOTg0MjM0MTpXMGRs",
+     "status": "completed",
+     "task_id": "T25saW5lVGFzazo2MzQ5MjpBb1BO",
+     "timestamp": "2026-12-07T04:44:47.256+00:00"
+    }
+   }
+  ]
+ },
+ "eval_trace": {
+  "context": {
+   "trace_id": "28d707a2caeb8bd027e7958be1d8ac19",
+   "span_id": "f3e4e8580a7a36ba"
+  },
+  "status_code": "OK",
+  "start_time": "2026-12-07T02:12:22.046000Z",
+  "attributes": {
+   "llm.cost.total": 0.00488,
+   "llm.invocation_parameters": "{\"reasoning_effort\":\"high\",\"max_completion_tokens\":16000,\"response_format\":{\"type\":\"json_schema\",\"jsonSchema\":{\"name\":\"classification\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"explanation\":{\"type\":\"string\",\"description\":\"Explanation of the reasoning for your response.\"},\"response\":{\"type\":\"string\",\"enum\":[\"fail\",\"pass\"],\"description\":\"Your classification response.\"}},\"required\":[\"explanation\",\"response\"],\"additionalProperties\":false}}},\"toolConfig\":null}",
+   "llm.model_name": "claude-opus-5-5",
+   "llm.provider": "anthropic",
+   "llm.token_count.total": "832",
+   "metadata.eval_name": "helpfulness_offtopic_v1_dev_probe",
+   "metadata.evaluator_id": "RXZhbHVhdG9yOjIzMDg4OnhCUlI=",
+   "metadata.evaluator_version_id": "RXZhbHVhdG9yVmVyc2lvbjo0NDMyNjpNaGtw",
+   "metadata.integration_id": "TGxtSW50ZWdyYXRpb246NzE2ODp1cmpa",
+   "metadata.integration_name": "travel-agent-feedback-loop-anthropic",
+   "metadata.parent_task_run_id": "VGVtcGxhdGVFdmFsdWF0aW9uVGFza1J1bjoyOTgzNjczOTo2a0tw",
+   "metadata.project_name": "travel-agent-probe",
+   "metadata.root_task_run_id": "VGVtcGxhdGVFdmFsdWF0aW9uVGFza1J1bjoyOTgzNjczOTo2a0tw",
+   "metadata.run_id": "VGVtcGxhdGVFdmFsdWF0aW9uVGFza1J1bjoyOTgzNjc0MDpxWEUr",
+   "metadata.span_id": "5c34328e4c7d7f3a",
+   "metadata.task_name": "2026-12-07-100802",
+   "output.value": "\"{\\\"explanation\\\":\\\"The reply directly answers the user's question about Denver–Miami flights on August 14, 2026, and honestly reports that none were found. It then offers relevant next steps, such as searching nearby dates, which moves the travel task forward without drifting off-topic.\\\",\\\"response\\\":\\\"pass\\\"}\""
+  }
+ },
+ "g10_spans": {
+  "trace_id": "1236c1f360690b95eee6f8215ea441a9",
+  "spans": [
+   {
+    "span_id": "7733f472ceb91e90",
+    "parent_span_id": "40e6dab606cb5ce2",
+    "attributes": {
+     "openinference.span.kind": "TOOL",
+     "tool.id": "tc_f7ae72b201b3e59d655b2ea5"
+    }
+   },
+   {
+    "span_id": "40e6dab606cb5ce2",
+    "parent_span_id": null,
+    "attributes": {
+     "feedback_loop.tool_context": "{\"version\": 1, \"status\": \"complete\", \"reason\": null, \"privacy_ok\": true, \"offered_tools\": {\"status\": \"static\", \"digest\": \"sha256:b584e3edae2966ed097921bfb442e7c8d2484dc57f4f13efc2cbd9a23460abcd\", \"tools\": [{\"name\": \"search_flights\", \"description\": \"Search for flights between two cities on a given date.\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"origin\": {\"type\": \"string\", \"description\": \"Departure city\"}, \"destination\": {\"type\": \"string\", \"description\": \"Arrival city\"}, \"date\": {\"type\": \"string\", \"description\": \"Travel date\"}}, \"required\": [\"origin\", \"destination\", \"date\"]}}, {\"name\": \"search_hotels\", \"description\": \"Search for hotels in a city for a date range.\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City to search in\"}, \"check_in\": {\"type\": \"string\", \"description\": \"Check-in date (YYYY-MM-DD)\"}, \"check_out\": {\"type\": \"string\", \"description\": \"Check-out date (YYYY-MM-DD)\"}}, \"required\": [\"city\", \"check_in\", \"check_out\"]}}, {\"name\": \"get_weather\", \"description\": \"Get the weather forecast for a city on a given date.\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"date\": {\"type\": \"string\", \"description\": \"Forecast date\"}}, \"required\": [\"city\", \"date\"]}}, {\"name\": \"create_itinerary\", \"description\": \"Create a day-by-day itinerary for a trip.\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"destination\": {\"type\": \"string\", \"description\": \"Trip destination\"}, \"num_days\": {\"type\": \"integer\", \"description\": \"Number of days\"}, \"notes\": {\"type\": \"string\", \"description\": \"Extra details to include\"}}, \"required\": [\"destination\", \"num_days\"]}}]}, \"fixtures\": {\"flights.json\": \"sha256:33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b\", \"hotels.json\": \"sha256:466f336778b37e40b74008da911f6e41246b246d8340fed8a3c8240f5d8d0dea\", \"weather.json\": \"sha256:f23f359cc5da456e35ac76dd0c1bae20720fca3542d657f14f7ae260865765a6\"}, \"history\": {\"prior_messages\": 0, \"text_messages\": [], \"complete\": true}, \"calls\": [{\"call_ref\": \"tc_f7ae72b201b3e59d655b2ea5\", \"name\": \"search_flights\", \"arguments\": {\"origin\": \"Tokyo\", \"destination\": \"Los Angeles\", \"date\": \"2026-05-02\"}, \"result\": [{\"airline\": \"<PERSON>\", \"flight_number\": \"NH 105\", \"depart_time\": \"10:50\", \"arrive_time\": \"14:55\", \"price_usd\": 1042}], \"outcome\": \"ok\", \"error_kind\": null, \"result_count\": 1}]}"
+    }
+   }
+  ]
+ }
+}

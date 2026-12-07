@@ -30,7 +30,7 @@ section { background: var(--card); border: 1px solid var(--line); border-radius:
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
   font-weight: 600; background: var(--line); white-space: nowrap; }
 .badge.live { background: var(--info-bg); color: var(--info); }
-.badge.control, .badge.fixture { background: var(--warn-bg); color: var(--warn); }
+.badge.control, .badge.fixture, .badge.development { background: var(--warn-bg); color: var(--warn); }
 .pill { display: inline-block; padding: 0 7px; border-radius: 4px; font-size: 12px;
   font-weight: 600; background: var(--line); }
 /* Green is only for a PASS verdict or SMTP acceptance. A finished process is neutral. */

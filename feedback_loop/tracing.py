@@ -381,7 +381,7 @@ class TracedChat:
         )
         turn_id = str(uuid.uuid4())
         capture_ms = round((time.perf_counter() - started) * 1000, 1)
-        trace_id = self._emit(
+        trace_id, root_span_id = self._emit(
             turn, safe, session_id, turn_id, response["status"], error, capture_ms
         )
         calls = [_call_summary(c) for c in turn.calls]
@@ -389,6 +389,7 @@ class TracedChat:
             record = {
                 "turn_id": turn_id,
                 "trace_id": trace_id,
+                "root_span_id": root_span_id,  # the AX span ID native evals attach to
                 "session_id": session_id,
                 "traffic_class": turn.traffic_class,
                 "provider": self.provider_label,
@@ -420,7 +421,7 @@ class TracedChat:
             capture_ms,
         )
 
-    def _emit(self, turn, safe, session_id, turn_id, status, error, capture_ms) -> str:
+    def _emit(self, turn, safe, session_id, turn_id, status, error, capture_ms):
         ok = safe.status == "ok"
         payload = safe.payload if ok else {}
         messages = payload.get("messages", [])
@@ -477,7 +478,8 @@ class TracedChat:
                 span.set_status(Status(StatusCode.ERROR))
             span.end(end_time=call["end_ns"])
         root.end(end_time=turn.end_ns)
-        return format(root.get_span_context().trace_id, "032x")
+        ctx = root.get_span_context()
+        return format(ctx.trace_id, "032x"), format(ctx.span_id, "016x")
 
 
 def _llm_attrs(call: dict, messages: list) -> dict:

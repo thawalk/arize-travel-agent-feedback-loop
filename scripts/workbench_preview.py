@@ -1,6 +1,6 @@
 """Standalone localhost preview of the read-only workbench against one SQLite store.
 
-  workbench_preview.py --db PATH --source live|control [--port 8790] [--fixture-progress]
+  workbench_preview.py --db PATH --source live|control|development [--port N] [--fixture-progress]
 
 Binds 127.0.0.1 only. The DB is opened read-only per request. `--source` is required
 because the DB does not record whether it holds live or CONTROL data.
@@ -42,7 +42,7 @@ def build_app(db: Path, source: str, fixture: bool):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--db", type=Path, required=True)
-    parser.add_argument("--source", choices=["live", "control"], required=True)
+    parser.add_argument("--source", choices=["live", "control", "development"], required=True)
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--fixture-progress", action="store_true")
     args = parser.parse_args(argv)

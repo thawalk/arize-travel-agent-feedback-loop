@@ -7,6 +7,9 @@
   probe-opus                                        ONE bounded Opus extractor control call
   export      --turn-id T                           persisted spans -> AX HTTP -> by-ID readback
   status                                            IDs, labels and states, no content
+  quality-import --capture DIR --native FILE --run FAMILY=RUN_ID
+                                                    once-mode native quality bridge: saved
+                                                    AX exports + code checks -> evaluations
 
 Opt-in scenario context: a loopback `X-Scenario-Id: G16` header names the case whose frozen
 request and fixture truth grade the turn. The /chat request and reply bodies are unchanged.
@@ -28,7 +31,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, Sp
 
 import agent_trace_repro as repro
 import v1_baseline as base
-from feedback_loop import grounding, store, worker
+from feedback_loop import grounding, native_quality, store, worker
 
 LOOPBACK = {"127.0.0.1", "::1"}
 CONTROL_REPLY = "Hotel Lumière is available at $385 per night."  # synthetic CONTROL text
@@ -257,15 +260,28 @@ def status(args) -> int:
         "usage": "SELECT component, ref, model, input_tokens, output_tokens, cache_read,"
         " cache_write, usd_estimate, created_at FROM usage ORDER BY created_at",
     }
-    print(json.dumps({k: [dict(r) for r in conn.execute(q)] for k, q in queries.items()},
-                     indent=1, ensure_ascii=False))  # fmt: skip
+    out = {k: [dict(r) for r in conn.execute(q)] for k, q in queries.items()}
+    if any(e["family"] in native_quality.FAMILIES for e in out["evaluations"]):
+        out["quality_current"] = native_quality.current(conn)  # one per turn and family
+    print(json.dumps(out, indent=1, ensure_ascii=False))
+    return 0
+
+
+def quality_import(args) -> int:
+    """Once-mode bridge from saved native exports. No model call, no job, no repair."""
+    runs = dict(r.split("=", 1) for r in args.run)
+    unknown = set(runs) - set(native_quality.FAMILIES)
+    if unknown:
+        raise SystemExit(f"unknown families: {sorted(unknown)}")
+    out = native_quality.run_once(store.connect(args.db), args.capture, args.native, runs)
+    print(json.dumps(out, indent=1, ensure_ascii=False))
     return 0
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("serve", "worker", "probe-opus", "regrade", "export", "status"):
+    for name in ("serve", "worker", "probe-opus", "regrade", "export", "status", "quality-import"):
         p = sub.add_parser(name)
         p.add_argument("--db", type=base.Path, default=store.DB_PATH)
     sub.choices["serve"].add_argument("--provider", choices=["anthropic"], required=True)
@@ -277,9 +293,14 @@ def main(argv=None) -> int:
     sub.choices["regrade"].add_argument("--turn-id", required=True)
     sub.choices["regrade"].add_argument("--out", type=base.Path, required=True)
     sub.choices["regrade"].add_argument("--extractor", choices=["opus", "stub"], required=True)
+    q = sub.choices["quality-import"]
+    q.add_argument("--capture", type=base.Path, action="append", required=True)
+    q.add_argument("--native", type=base.Path, action="append", required=True)
+    q.add_argument("--run", action="append", default=[], help="FAMILY=native task run ID")
     args = parser.parse_args(argv)
     commands = {"serve": serve, "worker": run_worker, "probe-opus": probe_opus, "regrade": regrade,
-                "export": export, "status": status}  # fmt: skip
+                "export": export, "status": status,
+                "quality-import": quality_import}  # fmt: skip
     return commands[args.command](args)
 
 

@@ -171,7 +171,8 @@ function renderCoverage(c) {
       ["Without any evaluation", "without_evaluation"]]),
     el("h3", {}, "Evaluated families"),
     c.families.length ? tableOf("evaluations", c.families, [["Family", "family"],
-      ["Labels", "labels", (v) => Object.entries(v).map(([l, n]) => `${l} ${n}`).join(", ")]])
+      ["Labels", "labels", (v) => Object.entries(v).map(([l, n]) => `${l} ${n}`).join(", ")],
+      ["Turns pending (no row)", "turns_without_row"]])
       : el("p", { class: "empty" }, "No family has any evaluation rows."),
     el("h3", {}, "Planned families with no evaluator rows"),
     el("p", {}, c.planned_without_evaluator.map((n) => el("span", { class: "pill UNKNOWN" },
@@ -183,14 +184,18 @@ const usd = (v) => `$${v.toFixed(4)}`;
 
 function render() {
   const source = document.getElementById("source");
-  source.textContent = state.source === "control" ? "CONTROL data" : "Live ops DB";
+  source.textContent = { control: "CONTROL data", development: "Development data" }[state.source]
+    || "Live ops DB";
   source.className = `badge ${state.source}`;
   document.getElementById("generated").textContent = state.generated_at
     ? `snapshot ${state.generated_at}` : "";
   const note = document.getElementById("source-note");
   note.hidden = false;
-  note.className = state.source === "control" ? "banner warn" : "banner";
-  note.textContent = state.source === "control"
+  note.className = state.source === "live" ? "banner" : "banner warn";
+  note.textContent = state.source === "development"
+    ? "Development data: imported real agent runs and automated evaluations. Not production "
+      + "rates or human-validated accuracy."
+    : state.source === "control"
     ? "CONTROL data: stub agent provider and stub extractor controls. Not a live incident, "
       + "not agent behaviour and not evidence of grader accuracy."
     : "Live ops DB. Labels are automated grader output with no human labels, not validated "

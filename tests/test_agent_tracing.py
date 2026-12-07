@@ -57,6 +57,9 @@ def test_two_turn_conversation_unchanged_and_traced_per_turn(traced):
     assert repro.check_structure(spans, [repro.TWO_TURN]) == []
     roots = sorted((s for s in spans if s.parent is None), key=lambda s: s.start_time)
     assert len(roots) == 2
+    records = [json.loads(line) for line in traced.artifact.read_text().splitlines()]
+    root_ids = [format(r.context.span_id, "016x") for r in roots]
+    assert [r["root_span_id"] for r in records] == root_ids
     for root, tool in zip(roots, ["search_flights", "search_hotels"], strict=True):
         children = sorted(
             (s for s in spans if s.parent and s.context.trace_id == root.context.trace_id),

@@ -30,17 +30,19 @@ EVENT_FIELDS = ("event", "at", "tool")  # anything else an adapter sends is drop
 FINDING_FIELDS = ("rule", "outcome", "entity", "source", "detail")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
-# Families in the plan (D9, Stage 6). Only price_availability has an evaluator key today, so
-# the others are display names that show as missing until rows with their own key exist.
-PLANNED_FAMILIES = {"price_availability": "Price and availability"}
-PLANNED_WITHOUT_KEY = ("Destination and ambiguity", "Tool use", "Helpfulness", "Security")
+# Families in the plan (D9, Stage 6), by evaluator key. Security has no key yet, so it shows
+# as missing until rows with its own key exist.
+PLANNED_FAMILIES = {"price_availability": "Price and availability",
+                    "clarification": "Destination and ambiguity", "tool_correctness": "Tool use",
+                    "helpfulness": "Helpfulness"}  # fmt: skip
+PLANNED_WITHOUT_KEY = ("Security",)
 
 # table -> allowlisted columns. Turn payloads, email bodies and fingerprints stay out.
 COLUMNS = {
     "turns": ("turn_id", "trace_id", "session_id", "traffic_class", "scenario_id",
               "http_status", "privacy_status", "created_at"),
     "evaluations": ("turn_id", "family", "evaluator_version", "label", "score", "job_id",
-                    "coverage_complete", "created_at"),
+                    "coverage_complete", "contract_sha256", "created_at"),
     "incidents": ("incident_id", "rule", "rule_version", "severity", "status", "revision",
                   "occurrence_count", "repair_status", "delivery_status", "pr_url", "opened_at",
                   "updated_at"),
@@ -62,7 +64,9 @@ COLUMNS = {
 JSON_FIELDS = {
     ("turns", "record"): {"provider": "$.provider"},
     ("evaluations", "extraction"): {"extraction_status": "$.status", "extraction_model": "$.model",
-                                    "extraction_errors": "$.errors"},
+                                    "extraction_errors": "$.errors", "kind": "$.kind",
+                                    "evidence_at": "$.evidence_at",
+                                    "native_outcome": "$.native_outcome"},
     ("derivation", "provenance"): {
         "derived_from_schema": "$.source_schema",
         "snapshot_sha256": "$.snapshot_sha256",
@@ -191,10 +195,22 @@ def _usage(rows: list[dict] | None) -> list[dict] | None:
 def _coverage(turns, evaluations) -> dict | None:
     if turns is None or evaluations is None:
         return None
-    families = {}
-    for e in evaluations:
+    families, rows = {}, {}
+    # Quality-bridge rows are immutable revisions: count only the one current result per
+    # (turn, family), never the history. Other rows keep their per-row count.
+    bridge = [e for e in evaluations if e.get("kind") == "native_quality_bridge"]
+    current = []
+    if bridge:
+        from feedback_loop import native_quality
+
+        current = [{"turn_id": t, "family": f, **c}
+                   for (t, f), c in native_quality.select_current(bridge).items()]  # fmt: skip
+    for e in [e for e in evaluations if e.get("kind") != "native_quality_bridge"] + current:
         f = families.setdefault(e["family"], {"family": e["family"], "labels": {}})
         f["labels"][e.get("label")] = f["labels"].get(e.get("label"), 0) + 1
+        rows.setdefault(e["family"], set()).add(e["turn_id"])
+    for name, f in families.items():  # pending, not success: no row for this family yet
+        f["turns_without_row"] = sum(t["turn_id"] not in rows[name] for t in turns)
     evaluated = {e["turn_id"] for e in evaluations}
     by_class = {}
     for t in turns:
@@ -255,14 +271,14 @@ def snapshot(db_path: Path, source: str) -> dict:
 def make_router(
     db_path: Path,
     *,
-    source: Literal["live", "control"],
+    source: Literal["live", "control", "development"],
     progress: ProgressAdapter | None = None,
     progress_label: Literal["integrated", "fixture"] = "integrated",
 ) -> APIRouter:
     """`progress(turn_id)` yields dicts with `event` (one of PROGRESS_EVENTS), `at` and
     optionally `tool`, emitted by real wrapper hooks. A fixture adapter must say so."""
-    if source not in ("live", "control"):
-        raise ValueError("source must be 'live' or 'control'")
+    if source not in ("live", "control", "development"):
+        raise ValueError("source must be 'live', 'control' or 'development'")
     db_path = Path(db_path)
     router = APIRouter(prefix="/ops")
     headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}

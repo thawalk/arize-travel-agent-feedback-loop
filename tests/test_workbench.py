@@ -67,6 +67,7 @@ def test_state_is_allowlisted_read_only_and_never_fakes_zero(db):
         "control",
         {"available": False, "label": None},
     )
+    assert client(db, source="development").get("/ops/state").json()["source"] == "development"
     incident = state["incidents"][0]
     assert incident["pr_url"] is None and "fingerprint" not in incident
     occurrence = incident["occurrences"][0]
