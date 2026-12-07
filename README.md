@@ -297,3 +297,38 @@ It runs the generator's two-turn conversation untraced and traced and compares p
 The gate requires zero canary hits in span names, attribute keys and values, the sanitised `var/agent-trace/<run>.jsonl` artifact and captured logs, all expected travel facts kept, and the expected trace structure and sessions.
 `--export-probe` exports only the gated `synthetic_privacy` stub traces, labelled `feedback_loop.provider=stub`, and passes only when the AX by-ID readback returns the same span names and session with no canary.
 Keys come only from the Keychain items `feedback-loop-arize` and `feedback-loop-anthropic` (account `travel-agent-feedback-loop`), only in those modes, and are never printed or passed in argv.
+
+## V1 grounding evaluation (experimental)
+
+The grader in `feedback_loop/grounding.py` is experimental.
+A captured 42-turn baseline has been graded experimentally, but no agreement with human labels has been measured.
+Known residual false-PASS paths (price-to-entity association, date sinks, omitted routes) are pending human review.
+
+Capture agent replies once, then grade them as often as the rubric changes, with no new agent calls:
+
+```bash
+uv run python scripts/v1_baseline.py plan
+uv run python scripts/v1_baseline.py run --run-label cap-stub --repeats 1                 # offline stub capture
+uv run python scripts/v1_baseline.py grade --from-run cap-stub --run-label g-stub-1       # stub extractor
+uv run python scripts/v1_baseline.py summary --run-label g-stub-1
+uv run python scripts/v1_baseline.py log-ax --run-label g-stub-1 --dry-run
+```
+
+- `capture.json` seals the agent, model, runtime, case, data and producer provenance, and it never changes. A resume with a different config is refused, and completed (case, repeat) pairs are never rerun.
+- `grade.json` links the capture label, its hash, its config and file checksums, plus the judge contract and the AX eval name `price_availability_v1_<12 hex of the judge hash>`. After a rubric or extractor change, grade into a new `--run-label`. The old capture and grade files stay byte-identical.
+- A missing, tampered or legacy capture (no `capture.json`) is refused.
+- `capture.json` (schema `capture.v2`) is paired with `spans.jsonl`: one line per recorded trace, holding the spans tracing emitted from the sanitised payload. `run --export` always replays these from disk, never from process memory. So a resumed or fresh-process export covers every recorded trace without new agent calls.
+- `run --export` exits 0 only when every recorded trace is privacy-ok, has non-empty root and tool input/output, and reads back from AX by trace ID with the same span IDs, parents and values. Verified traces are not resent. A `capture.v1` run can be graded but not exported.
+- `--provider anthropic`, `--extractor opus`, `--export` and `log-ax` without `--dry-run` are opt-in paid or remote steps that require project credentials and approval.
+
+## Incident repair workbench (local prototype)
+
+`scripts/critical_loop.py` persists turns and runs evaluation and alert workers.
+`scripts/investigate.py` continues an incident through an isolated repair attempt and independent checks.
+`scripts/workbench_preview.py` exposes a read-only operational view, including actual progress and blocked validation reasons.
+
+Candidate acceptance remains blocked without an accepted frozen grader and complete paired baseline coverage.
+Local checks do not establish a GitHub Actions run or an accepted repair PR.
+The hotel last-night convention is a project default, not a confirmed customer ruling.
+
+![Local workbench showing blocked candidate validation](docs/images/workbench-blocked.png)

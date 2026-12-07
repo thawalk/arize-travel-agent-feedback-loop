@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Feedback loop workbench</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="app.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Feedback loop workbench</h1>
+      <p class="sub">Read-only staff view of one SQLite store. Nothing here changes state.</p>
+    </div>
+    <div class="head-meta">
+      <span id="source" class="badge">loading</span>
+      <span id="generated" class="muted"></span>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+  </header>
+  <div id="source-note" class="banner" hidden></div>
+  <div id="error" class="banner bad" role="alert" hidden></div>
+  <div id="unavailable" class="banner warn" hidden></div>
+  <nav>
+    <a href="#incidents">Incidents</a><a href="#jobs">Jobs</a><a href="#outbox">Outbox</a>
+    <a href="#evaluations">Evaluations</a><a href="#coverage">Coverage</a><a href="#usage">Usage</a>
+    <a href="#progress">Progress</a>
+  </nav>
+  <main>
+    <section id="incidents"><h2>Incidents</h2><div class="body"></div></section>
+    <section id="jobs"><h2>Jobs</h2><div class="body"></div></section>
+    <section id="outbox"><h2>Alert outbox</h2><div class="body"></div></section>
+    <section id="evaluations"><h2>Evaluations</h2><div class="body"></div></section>
+    <section id="coverage"><h2>Coverage</h2><div class="body"></div></section>
+    <section id="usage"><h2>Model usage</h2><div class="body"></div></section>
+    <section id="progress">
+      <h2>Turn progress</h2>
+      <div id="progress-status" class="banner"></div>
+      <form id="progress-form">
+        <label for="turn-id">Turn ID</label>
+        <input id="turn-id" name="turn" placeholder="00000000-0000-0000-0000-000000000000"
+               pattern="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" required>
+        <button type="submit">Follow</button>
+      </form>
+      <ol id="progress-events" class="timeline"></ol>
+    </section>
+  </main>
+</body>
+</html>

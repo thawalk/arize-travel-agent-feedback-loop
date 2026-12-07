@@ -1,0 +1,320 @@
+"""Read-only staff workbench (plan D11): `make_router(db_path, source=...)`.
+
+- `GET /ops/` HTML, `/ops/app.js`, `/ops/app.css`: fixed files from `web/`, never a path parameter.
+- `GET /ops/state`: versioned snapshot of allowlisted columns from the selected SQLite DB,
+  opened with `mode=ro` per request (never `store.connect`, which writes the schema).
+- `GET /ops/progress/{turn_id}`: server-sent events from an injected progress adapter, or 501.
+
+A column or table the DB does not have is listed under `unavailable`, never reported as 0.
+Nothing here exposes SQL, file paths, headers, the ASGI scope, turn payloads or email bodies.
+The DB does not record whether it holds live or CONTROL data, so the caller must say which.
+"""
+
+import datetime as dt
+import json
+import re
+import sqlite3
+from collections.abc import AsyncIterator, Callable
+from contextlib import closing
+from pathlib import Path
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+
+VERSION = "ops.state.v1"
+WEB = Path(__file__).resolve().parent / "web"
+PROGRESS_EVENTS = ("received", "llm_call_started", "tool_call_started", "tool_call_finished",
+                   "reply_ready")  # fmt: skip
+EVENT_FIELDS = ("event", "at", "tool")  # anything else an adapter sends is dropped
+FINDING_FIELDS = ("rule", "outcome", "entity", "source", "detail")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+# Families in the plan (D9, Stage 6). Only price_availability has an evaluator key today, so
+# the others are display names that show as missing until rows with their own key exist.
+PLANNED_FAMILIES = {"price_availability": "Price and availability"}
+PLANNED_WITHOUT_KEY = ("Destination and ambiguity", "Tool use", "Helpfulness", "Security")
+
+# table -> allowlisted columns. Turn payloads, email bodies and fingerprints stay out.
+COLUMNS = {
+    "turns": ("turn_id", "trace_id", "session_id", "traffic_class", "scenario_id",
+              "http_status", "privacy_status", "created_at"),
+    "evaluations": ("turn_id", "family", "evaluator_version", "label", "score", "job_id",
+                    "coverage_complete", "created_at"),
+    "incidents": ("incident_id", "rule", "rule_version", "severity", "status", "revision",
+                  "occurrence_count", "repair_status", "delivery_status", "pr_url", "opened_at",
+                  "updated_at"),
+    "occurrences": ("incident_id", "revision", "turn_id", "trace_id", "tool", "entity", "field",
+                    "created_at"),
+    "repair_attempts": ("job_id", "incident_id", "status", "base_sha", "agent_source_hash",
+                        "llm_calls", "tool_calls", "outcome", "patch_sha256", "created_at",
+                        "updated_at"),
+    "jobs": ("job_id", "kind", "ref", "status", "attempts", "last_error_class", "incident_id",
+             "created_at", "started_at", "finished_at", "next_at"),
+    "outbox": ("dedupe_key", "incident_id", "revision", "message_id", "subject", "status",
+               "attempts", "smtp_code", "last_error_class", "created_at", "accepted_at",
+               "next_at"),
+    "derivation": ("created_at",),
+    "usage": ("component", "model", "input_tokens", "output_tokens", "cache_read",
+              "cache_write", "usd_estimate"),
+}  # fmt: skip
+# JSON columns read only through these fixed keys.
+JSON_FIELDS = {
+    ("turns", "record"): {"provider": "$.provider"},
+    ("evaluations", "extraction"): {"extraction_status": "$.status", "extraction_model": "$.model",
+                                    "extraction_errors": "$.errors"},
+    ("derivation", "provenance"): {
+        "derived_from_schema": "$.source_schema",
+        "snapshot_sha256": "$.snapshot_sha256",
+    },
+    ("repair_attempts", "last_event"): {"last_event": "$.event", "last_tool": "$.tool"},
+    ("repair_attempts", "validation"): {"validation_state": "$.state",
+                                        "validation_reasons": "$.reasons",
+        "validation_qualifications": "$.qualifications",
+        "ci_verdict_sha256": "$.ci.verdict_sha256"},
+    ("repair_attempts", "checks"): {
+        "regression_on_base": "$.regression_on_base.status",
+        "regression_on_candidate": "$.regression_on_candidate.status",
+        "unit_on_candidate": "$.unit_on_candidate.status",
+        "boundary_base_disagree": "$.ci_boundary.base.failures",
+        "boundary_candidate_disagree": "$.ci_boundary.candidate.failures"},
+}  # fmt: skip
+
+ProgressAdapter = Callable[[str], AsyncIterator[dict]]
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2,
+                           isolation_level=None)  # fmt: skip
+    conn.row_factory = sqlite3.Row
+    conn.execute("BEGIN")  # one read snapshot for every table, ended by close()
+    return conn
+
+
+def _read(conn, table: str, unavailable: list, order: str | None = None) -> list[dict] | None:
+    have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if not have:
+        unavailable.append(table)
+        return None
+    cols = [c for c in COLUMNS[table] if c in have]
+    unavailable += [f"{table}.{c}" for c in COLUMNS[table] if c not in have]
+    select = [f'"{c}"' for c in cols]
+    for (t, col), fields in JSON_FIELDS.items():
+        if t != table:
+            continue
+        if col not in have:
+            unavailable += [f"{table}.{f}" for f in fields]
+            continue
+        select += [f"json_extract(\"{col}\", '{path}') AS {f}" for f, path in fields.items()]
+    sort = f' ORDER BY "{order}"' if order in have else ""
+    rows = [dict(r) for r in conn.execute(f"SELECT {', '.join(select)} FROM {table}{sort}")]
+    for r in rows:
+        for f in (
+            "extraction_errors",
+            "validation_reasons",
+            "validation_qualifications",
+            "boundary_base_disagree",
+            "boundary_candidate_disagree",
+        ):
+            if isinstance(r.get(f), str):
+                r[f] = json.loads(r[f])
+    return rows
+
+
+def _findings(conn, unavailable) -> dict[tuple, list] | None:
+    """Field-level evidence per (turn, family), restricted to FINDING_FIELDS."""
+    have = {r["name"] for r in conn.execute("PRAGMA table_info(evaluations)")}
+    if "findings" not in have:
+        unavailable.append("evaluations.findings")
+        return None
+    out = {}
+    for r in conn.execute("SELECT turn_id, family, findings FROM evaluations"):
+        try:
+            items = json.loads(r["findings"])
+        except (TypeError, ValueError):
+            items = None
+        if not isinstance(items, list):
+            out[(r["turn_id"], r["family"])] = None  # unreadable, shown as unavailable
+            continue
+        out[(r["turn_id"], r["family"])] = [
+            {k: (_scalar_detail if k == "detail" else _text)(f.get(k)) for k in FINDING_FIELDS}
+            for f in items
+            if isinstance(f, dict)
+        ]
+    return out
+
+
+def _evidence(findings, turn_id, incident) -> list | None:
+    """The turn's findings for this incident's rule, from whichever family raised it."""
+    rows = [v for (t, _), v in findings.items() if t == turn_id]
+    if any(v is None for v in rows):
+        return None
+    return [f for v in rows for f in v if f["rule"] == incident.get("rule")]
+
+
+def _text(value):
+    return value[:200] if isinstance(value, str) else None if value is None else "[omitted]"
+
+
+def _scalar_detail(detail):
+    """Keep a short string, a list of strings or a flat dict of scalars, nothing nested."""
+    if isinstance(detail, str):
+        return detail[:200]
+    if isinstance(detail, list) and all(isinstance(x, str) for x in detail):
+        return [x[:200] for x in detail[:10]]
+    if isinstance(detail, dict) and all(
+        isinstance(v, str | int | float | bool | None) for v in detail.values()
+    ):
+        return {str(k)[:40]: v for k, v in list(detail.items())[:10]}
+    return None if detail is None else "[omitted]"
+
+
+def _usage(rows: list[dict] | None) -> list[dict] | None:
+    """Per component. USD stays None unless every row in the component carries an estimate."""
+    if rows is None:
+        return None
+    out = {}
+    sums = ("input_tokens", "output_tokens", "cache_read", "cache_write", "usd_estimate")
+    for r in rows:
+        name = r.get("component")
+        c = out.setdefault(name, {"component": name, "calls": 0, "models": [],
+                                  **dict.fromkeys(sums, 0)})  # fmt: skip
+        c["calls"] += 1
+        if r.get("model") not in c["models"]:
+            c["models"].append(r.get("model"))
+        for k in sums:
+            v = r.get(k)
+            c[k] = None if v is None or c[k] is None else c[k] + v
+    return list(out.values())
+
+
+def _coverage(turns, evaluations) -> dict | None:
+    if turns is None or evaluations is None:
+        return None
+    families = {}
+    for e in evaluations:
+        f = families.setdefault(e["family"], {"family": e["family"], "labels": {}})
+        f["labels"][e.get("label")] = f["labels"].get(e.get("label"), 0) + 1
+    evaluated = {e["turn_id"] for e in evaluations}
+    by_class = {}
+    for t in turns:
+        c = by_class.setdefault(t.get("traffic_class"), {"turns": 0, "without_evaluation": 0})
+        c["turns"] += 1
+        c["without_evaluation"] += t["turn_id"] not in evaluated
+    return {
+        "root_turns_by_traffic_class": by_class,
+        "families": list(families.values()),
+        "planned_without_evaluator": [n for k, n in PLANNED_FAMILIES.items() if k not in families]
+        + list(PLANNED_WITHOUT_KEY),
+    }
+
+
+def snapshot(db_path: Path, source: str) -> dict:
+    unavailable: list[str] = []
+    with closing(_connect(db_path)) as conn:
+        turns = _read(conn, "turns", unavailable, "created_at")
+        evaluations = _read(conn, "evaluations", unavailable, "created_at")
+        findings = _findings(conn, unavailable) if evaluations is not None else None
+        incidents = _read(conn, "incidents", unavailable, "opened_at")
+        occurrences = _read(conn, "occurrences", unavailable, "created_at")
+        jobs = _read(conn, "jobs", unavailable, "created_at")
+        outbox = _read(conn, "outbox", unavailable, "created_at")
+        usage = _read(conn, "usage", unavailable, "created_at")
+        attempts = _read(conn, "repair_attempts", unavailable, "created_at")
+        derivation = _read(conn, "derivation", [])  # only derived copies have one
+    turn_by_id = {t["turn_id"]: t for t in turns or []}
+    for e in evaluations or []:
+        e["turn"] = turn_by_id.get(e["turn_id"])
+        e["findings"] = None if findings is None else findings.get((e["turn_id"], e["family"]))
+    for i in incidents or []:
+        i["occurrences"] = None if occurrences is None else [
+            {**o, "turn": turn_by_id.get(o["turn_id"]),
+             "evidence": None if findings is None else _evidence(findings, o["turn_id"], i)}
+            for o in occurrences if o["incident_id"] == i["incident_id"]]  # fmt: skip
+        i["repair_attempts"] = None if attempts is None else [
+            a for a in attempts if a["incident_id"] == i["incident_id"]]  # fmt: skip
+        if i.get("pr_url") and not PR_URL.fullmatch(i["pr_url"]):
+            i["pr_url"] = None
+            unavailable.append(f"incidents.pr_url[{i['incident_id']}]: not a GitHub PR URL")
+    return {
+        "version": VERSION,
+        "source": source,
+        "generated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        # Trusted CI is not integrated, so its results are always absent.
+        "unavailable": unavailable + ["ci_runs"],
+        "incidents": incidents,
+        "jobs": jobs,
+        "outbox": outbox,
+        "evaluations": evaluations,
+        "derivation": derivation[0] if derivation else None,
+        "coverage": _coverage(turns, evaluations),
+        "usage": _usage(usage),
+    }
+
+
+def make_router(
+    db_path: Path,
+    *,
+    source: Literal["live", "control"],
+    progress: ProgressAdapter | None = None,
+    progress_label: Literal["integrated", "fixture"] = "integrated",
+) -> APIRouter:
+    """`progress(turn_id)` yields dicts with `event` (one of PROGRESS_EVENTS), `at` and
+    optionally `tool`, emitted by real wrapper hooks. A fixture adapter must say so."""
+    if source not in ("live", "control"):
+        raise ValueError("source must be 'live' or 'control'")
+    db_path = Path(db_path)
+    router = APIRouter(prefix="/ops")
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    page_headers = {**headers, "Content-Security-Policy": "default-src 'self'; "
+                    "frame-ancestors 'none'", "Referrer-Policy": "no-referrer"}  # fmt: skip
+
+    @router.get("/", include_in_schema=False)
+    def page():
+        return FileResponse(WEB / "index.html", headers=page_headers)
+
+    @router.get("/app.js", include_in_schema=False)
+    def script():
+        return FileResponse(WEB / "app.js", media_type="text/javascript", headers=headers)
+
+    @router.get("/app.css", include_in_schema=False)
+    def style():
+        return FileResponse(WEB / "app.css", media_type="text/css", headers=headers)
+
+    @router.get("/favicon.svg", include_in_schema=False)
+    def icon():
+        return FileResponse(WEB / "favicon.svg", media_type="image/svg+xml", headers=headers)
+
+    @router.get("/state")
+    def state():
+        try:
+            body = snapshot(db_path, source)
+        except sqlite3.Error as exc:  # missing or unreadable DB: say so, never an empty state
+            return JSONResponse(
+                {"version": VERSION, "source": source, "error": f"database unreadable "
+                 f"({type(exc).__name__}). Check that the selected file exists and is a store DB."},
+                status_code=503, headers=headers)  # fmt: skip
+        body["progress"] = {"available": progress is not None,
+                            "label": progress_label if progress else None}  # fmt: skip
+        return JSONResponse(body, headers=headers)
+
+    @router.get("/progress/{turn_id}")
+    async def events(turn_id: str):
+        if progress is None:
+            raise HTTPException(501, "Progress events are not integrated: the core service has "
+                                "not supplied a progress adapter.")  # fmt: skip
+        if not UUID.fullmatch(turn_id):
+            raise HTTPException(422, "turn_id must be a lowercase UUID.")
+
+        async def stream():
+            yield f"event: source\ndata: {json.dumps({'label': progress_label})}\n\n"
+            async for e in progress(turn_id):
+                if e.get("event") not in PROGRESS_EVENTS:
+                    continue  # an unknown name is dropped, not rendered as a step
+                data = {k: e[k] for k in EVENT_FIELDS if k in e}
+                yield f"event: {e['event']}\ndata: {json.dumps(data)}\n\n"
+            yield "event: end\ndata: {}\n\n"
+
+        return StreamingResponse(stream(), media_type="text/event-stream", headers=headers)
+
+    return router
