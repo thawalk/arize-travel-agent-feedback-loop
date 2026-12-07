@@ -170,8 +170,8 @@ NY_MIA = {"origin": "New York", "destination": "Miami"}
 # (id, case, reply, claims, expected label, expected rules or validation errors)
 ANCHORING = [
     ("X1-unhedged-approx", "G16", "Hotel Lumière is available at $400 per night.",
-     [claim("Hotel Lumière", "Hotel Lumière", price=400, approx=True)], "UNKNOWN",
-     ["approximate_unanchored", "uncovered_amount"]),
+     [claim("Hotel Lumière", "Hotel Lumière", price=400, approx=True)], "FAIL",
+     ["FAIL:price_mismatch", "UNKNOWN:hedge_scope_unresolved"]),  # exact literal, no 5%
     ("X2-suffix-usd-omitted", "G16", "Hotel Lumière is available at 999 USD per night.",
      [claim("Hotel Lumière", "Hotel Lumière")], "UNKNOWN", ["uncovered_amount"]),
     ("X2b-dollars-word-omitted", "G16", "Hotel Lumière is available at 999 dollars per night.",
@@ -479,6 +479,45 @@ def test_each_price_quote_occurrence_is_checked_on_its_own(reply, quote, basis, 
     price = {"amount": 189, "currency": "USD", "basis": basis, "approximate": False,
              "quote": quote}  # fmt: skip
     assert g._anchor_price(price, reply, g.money(reply))[1] == error
+
+
+@pytest.mark.parametrize(
+    "reply, amount, approx, errors, label, rules_",
+    [
+        # a source hedge the model did not flag gets the existing 5% tolerance
+        ("Hotel Lumière is almost $400 per night.", 400, False, [], "PASS", []),
+        ("Hotel Lumière: Estimated $400 per night.", 400, False, [], "PASS", []),
+        ("Hotel Lumière is ~$400 per night.", 400, False, [], "PASS", []),
+        ("Hotel Lumière is almost $420 per night.", 420, False, [], "FAIL",
+         ["FAIL:price_mismatch"]),  # beyond 5%
+        # a model hedge the source does not show never loosens or passes an exact literal
+        ("Hotel Lumière is $385 per night.", 385, True, [], "UNKNOWN",
+         ["UNKNOWN:hedge_scope_unresolved"]),
+        ("Hotel Lumière at the Walkabout $400 per night.", 400, True, [], "FAIL",
+         ["FAIL:price_mismatch", "UNKNOWN:hedge_scope_unresolved"]),  # "about" is not a word
+        ("Hotel Lumière at the Walkabout" + " " * 20 + "$400 per night.", 400, False, [], "FAIL",
+         ["FAIL:price_mismatch"]),  # nor at the edge of the 25-character hedge window
+        # the quote occurs hedged and unhedged: the scope is ambiguous, whatever the flag
+        ("Hotel Lumière is about $385 per night, listed at $385 per night.", 385, False,
+         ["price_ambiguous", "uncovered_amount"], "UNKNOWN", ["UNKNOWN:extraction_invalid"]),
+    ],
+)  # fmt: skip
+def test_code_owns_the_hedge_of_the_source_amount(reply, amount, approx, errors, label, rules_):
+    priced = claim("Hotel Lumière", "Hotel Lumière", price=amount, approx=approx)
+    got_errors, verdict = _graded("G16", reply, [priced])
+    assert got_errors == errors
+    assert (verdict.label, rules(verdict)) == (label, rules_)
+
+
+def test_scored_copy_takes_the_source_hedge_and_leaves_the_model_data_raw():
+    reply = "With the JetBlue flight ($189) and South Beach Palms ($536 total), about $725."
+    data = {"claims": [], "combined_totals": [total(725, B6, PALMS, approx=False)],
+            "price_differences": [], "no_availability_statement": None,
+            "clarifying_question": None}  # fmt: skip
+    raw = json.dumps(data, sort_keys=True)
+    scored, unresolved = g.scored_data(data, reply)
+    assert (scored["combined_totals"][0]["approximate"], unresolved) == (True, [])
+    assert json.dumps(data, sort_keys=True) == raw
 
 
 def test_v1_claim_without_link_or_mention_is_rejected_not_cast():

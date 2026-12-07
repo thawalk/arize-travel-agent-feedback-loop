@@ -24,9 +24,37 @@
     "files_sha256": {
       "runs.jsonl": "00da9dc5d909cc097a24a86b7c912b9e67662bfa0364ac96f4ebc2dda6b6c33f",
       "turns.jsonl": "51942cf0253b59befcfc02de4eabd33f0713e5a55182215adcf1aa7fe73f07bd"
+    },
+    "extractions": {
+      "run_label": "grade-opus-38e1963d-v2-7b2c082",
+      "grade_sha256": "303564ef343450e5b4f84981ebed4bb0c2e5b5eb67e8b4b59b64901e2a09eede",
+      "files_sha256": {
+        "grade.json": "36e9dd19e316f315a18bcacd53d46e7eb23b17d7c1d5851987aa0a9a47671eee",
+        "grades.jsonl": "ac3857c883250bd2a20d3b3b0045d51e77548ee7528fbd1b1a67bd5ac571068c"
+      },
+      "contract_sha256": "38e1963d9f87f3dfc1cad04d04f6fb9f5f90989dd9dc5eec456c1ec525eb3502",
+      "source_commit": "7b2c082e6f788c9d15ca945e9eee44ced708a1ce",
+      "sampling": {
+        "model": "claude-opus-5-5",
+        "effort": "high",
+        "max_tokens": 16000,
+        "timeout_s": 120.0,
+        "max_retries": 0,
+        "prompt_sha256": "6ebfa0d9c877bc82442c2a6b39559e980413e96cc1141be8ca3757d74e9e3d03",
+        "schema_sha256": "04d9370dcfa2abc73772f9bb0592f4264d22a5d12ac8bb7c4350f6b2f6183527"
+      },
+      "source_model_calls": 42,
+      "source_usage": {
+        "input_tokens": 215761,
+        "output_tokens": 54462,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0
+      },
+      "operator_provider_calls": 0,
+      "reused": "extraction.data and resolved model only, re-validated and re-graded"
     }
   },
-  "extractor": "opus",
+  "extractor": "cached",
   "judge": {
     "eval_name": "price_availability_v1",
     "turn_checks": {
@@ -63,17 +91,51 @@
       "eligible": "parsed, and re-validation errors are exactly [uncovered_amount]"
     },
     "files": {
-      "feedback_loop/grounding.py": "b67105a02ae654befee16aa6dc3eff3de2ae6cd12026e98e1094dc383470c05e",
+      "feedback_loop/grounding.py": "aa67c190421b273d6ab747ec9e7275f1dce0b5056224c764d35660d330eae27f",
       "feedback_loop/oracle.py": "e1bee5cf9df0495a056726ca1e58563dee3c88d447d0e08b50fd7e3378c76c15",
       "feedback_loop/privacy.py": "b12c3eec96c6e1632d09d0a5bdba103c1e9ea472ec1b3534a6e52e93e8c8e187",
       "data/hotels.json": "466f336778b37e40b74008da911f6e41246b246d8340fed8a3c8240f5d8d0dea",
       "data/flights.json": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b",
       "evals/v1_cases.json": "077bd608befb4ba12e9e8c2e98371fef62f9d4a2052e47664f5287cd4d632249"
     },
-    "contract_sha256": "38e1963d9f87f3dfc1cad04d04f6fb9f5f90989dd9dc5eec456c1ec525eb3502"
+    "contract_sha256": "7e35272e005c5a1b6a584e51354d2b48b3c08fa28d693d54814d69e45d7bbb73"
   },
-  "eval_name": "price_availability_v1_38e1963d9f87",
-  "created_at": "2026-12-07T16:53:25.728+00:00",
-  "source_commit": "7b2c082e6f788c9d15ca945e9eee44ced708a1ce",
-  "grade_sha256": "303564ef343450e5b4f84981ebed4bb0c2e5b5eb67e8b4b59b64901e2a09eede"
+  "eval_name": "price_availability_v1_7e35272e005c",
+  "created_at": "2026-12-07T20:44:09.859+00:00",
+  "source_commit": "66aa68ac4fcb658825cf391946b975c63415d14c",
+  "grading_source": {
+    "kind": "working_tree_snapshot.v1",
+    "base_commit": "66aa68ac4fcb658825cf391946b975c63415d14c",
+    "dirty": true,
+    "changed_paths": [
+      "feedback_loop/candidate_grade.py",
+      "feedback_loop/grounding.py",
+      "tests/test_grounding.py"
+    ],
+    "patch_from_base": {
+      "format": "git diff --binary --full-index HEAD",
+      "sha256": "28dd4c5a47d0f26062f3bfd21b606f83b06baee36de534bc97bd6c21df00c934"
+    },
+    "files_sha256": {
+      "data/flights.json": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b",
+      "data/hotels.json": "466f336778b37e40b74008da911f6e41246b246d8340fed8a3c8240f5d8d0dea",
+      "evals/v1_cases.json": "077bd608befb4ba12e9e8c2e98371fef62f9d4a2052e47664f5287cd4d632249",
+      "feedback_loop/__init__.py": "f4194c400a33282f3bb873227b2b43adda927eef499120f0e04f99a5124d6234",
+      "feedback_loop/ax_evals.py": "cb8bb2849dd72af6b4f46927fa34cf8ed8f29dc39d652de90dbe9bab4d053a64",
+      "feedback_loop/candidate_grade.py": "1822a66bce7af53f9a15330b5ef9ed963c36729db8262280ee9821ee896b9a12",
+      "feedback_loop/grounding.py": "aa67c190421b273d6ab747ec9e7275f1dce0b5056224c764d35660d330eae27f",
+      "feedback_loop/oracle.py": "e1bee5cf9df0495a056726ca1e58563dee3c88d447d0e08b50fd7e3378c76c15",
+      "feedback_loop/privacy.py": "b12c3eec96c6e1632d09d0a5bdba103c1e9ea472ec1b3534a6e52e93e8c8e187",
+      "feedback_loop/records.py": "659c25e8b96cf64fff473a83899b8e8fb4e1b4cef97e2b08981411f7b68fc179",
+      "pyproject.toml": "8657044bd01da4fcaa002e02879f4a89cf81fd352a8aca775aaec8311d0d6fbc",
+      "scripts/agent_trace_repro.py": "1b5299bec920a3b41b7f7ccfec91416e5c26f3e927bc7b447466e39aed269759",
+      "scripts/generate_traffic.py": "717f11e8661376126ce2b06d86d45a41dd5a6fe56cb29bb8bd90073366f2c046",
+      "scripts/v1_baseline.py": "c95fe564be11bf8ed2c5eb453ea919e4a36b09bf6344420b4e3a3f5df99c0ba4",
+      "uv.lock": "67c3f5a79327bd860162865cdec322f54390d584df18ce957cead352650f5b59"
+    },
+    "contract_sha256": "7e35272e005c5a1b6a584e51354d2b48b3c08fa28d693d54814d69e45d7bbb73",
+    "snapshot_sha256": "77d229fcf03185b45f9e43cca0b69fd7f981a204fb7fe74eb1f5ea7f523734c2",
+    "note": "source_commit is the checkout's git HEAD. The graded code is that commit plus patch_from_base (dirty=true), not HEAD alone. Sampling provenance stays in source.extractions."
+  },
+  "grade_sha256": "7e449858e9162659cb042070a30997cceb38322afacfa12ee8ee6fac70db97e9"
 }

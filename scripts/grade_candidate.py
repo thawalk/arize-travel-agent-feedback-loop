@@ -12,7 +12,9 @@ private line, for example piped from the project Keychain item by the operator.
 `--ci-identity INCIDENT` replaces --proposal in CI, where the candidate commit, not a
 repair proposal file, is the identity. Writes `<verdict_sha256>.json` (staff only) and
 `<verdict_sha256>.repair.json` (DEV detail plus the coarse protected-set signal), and
-never overwrites an earlier verdict. Exit 0 only for ACCEPT.
+never overwrites an earlier verdict. A live run also writes `<verdict_sha256>.evidence.jsonl`
+(staff only, never repair context): each turn's reply, tool calls and raw extraction stages,
+appended and fsynced before the turn is graded. Exit 0 only for ACCEPT.
 """
 
 import argparse
@@ -43,6 +45,7 @@ INFRA = (
     "sandbox_or_runner_error:docker",
     "sandbox_or_runner_error:schema_export",
     "sandbox_or_runner_error:agent_model_mismatch",
+    "sandbox_or_runner_error:evidence_write_failed",
 )
 
 
@@ -95,7 +98,6 @@ def live_factories(key: str | None, frozen_path: Path | None, *, http_client=Non
     import anthropic
 
     import agent.config
-    from feedback_loop import grounding
 
     def client():
         return anthropic.Anthropic(api_key=key, base_url=ANTHROPIC_URL, max_retries=0,
@@ -107,7 +109,7 @@ def live_factories(key: str | None, frozen_path: Path | None, *, http_client=Non
             raise RuntimeError("agent_model_mismatch")
         return cg.host_runner(client(), sandbox)
 
-    return runner_factory, grounding.Extractor(client())
+    return runner_factory, cg.RecordingExtractor(client())
 
 
 def main(argv=None) -> int:
@@ -139,12 +141,15 @@ def main(argv=None) -> int:
             "summary": "ci identity from the candidate commit",
             "usage": {},
         }
-    runner_factory, extract = (None, None)
+    runner_factory, extract, observe = (None, None, None)
+    args.out.mkdir(parents=True, exist_ok=True)
+    evidence = args.out / f"evidence-{os.getpid()}.jsonl"
     if args.live:
         if args.live == "stdin" and os.path.exists(CA_FILE):
             os.environ.setdefault("SSL_CERT_FILE", CA_FILE)
         key = read_credential(args.live)  # before any agent module is imported
         runner_factory, extract = live_factories(key, args.frozen_grader)
+        observe = cg.evidence_writer(evidence, canaries=(key,) if key else ())
         del key
     verdict = cg.validate(
         proposal=proposal,
@@ -156,9 +161,11 @@ def main(argv=None) -> int:
         sandbox_factory=_sandbox_factory(),
         runner_factory=runner_factory,
         extract=extract,
+        observe=observe,
     )
-    args.out.mkdir(parents=True, exist_ok=True)
     digest = verdict["verdict_sha256"]
+    if evidence.exists() and not (args.out / f"{digest}.evidence.jsonl").exists():
+        evidence.rename(args.out / f"{digest}.evidence.jsonl")
     for name, body in ((f"{digest}.json", verdict),
                        (f"{digest}.repair.json", cg.repair_view(verdict))):  # fmt: skip
         with open(args.out / name, "x") as f:  # never overwrite grade history

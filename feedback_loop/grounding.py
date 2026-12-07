@@ -39,6 +39,7 @@ Contract decisions (D6 plus the user's 6 December V1 brief):
   relative date. An honest no-data reply passes when truth is empty.
 """
 
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -92,7 +93,8 @@ _PLACEHOLDER = re.compile(r"<[A-Z_]+>")
 
 # Bounded grammar (contract v1, anchored extraction). The extractor only locates spans and
 # classifies meaning. Amounts, currency class, hedges, route cities and dates are derived
-# here from the reply text, and the extractor's values must agree with them. Anything this
+# here from the reply text. The extractor's values must agree with them, except the hedge,
+# which is taken from the reply alone (see `scored_data`). Anything this
 # grammar does not support is detected where possible and must be covered, so it ends as
 # UNKNOWN, never a silent PASS. It is not general language understanding.
 _NUM = r"(?P<n>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<f>\d{1,2}))?"
@@ -107,7 +109,8 @@ _MONEY = [  # (currency class, pattern), earlier patterns win overlaps
     ("UNSUPPORTED", rf"\b{_NUM}\s?(?:per night|/\s?night|a night|nightly)\b"),  # no currency
 ]
 _MONEY = [(c, re.compile(p, re.IGNORECASE)) for c, p in _MONEY]
-HEDGES = r"about|around|approximately|approx\.?|roughly|nearly|almost|estimated|~|≈"
+# A hedge word must start a word, so "Walkabout $189" is not hedged. Symbols need no boundary.
+HEDGES = r"\b(?:about|around|approximately|approx\.?|roughly|nearly|almost|estimated)|~|≈"
 _HEDGE = re.compile(rf"(?:{HEDGES})\s*$", re.IGNORECASE)
 _PER_NIGHT = re.compile(r"\s*(?:/\s?(?:night|nt)\b|per night\b|a night\b|nightly\b)", re.I)
 _MONTH_NAMES = "jan feb mar apr may jun jul aug sep oct nov dec".split()
@@ -179,7 +182,7 @@ def money(text: str) -> list[Money]:
             b,
             _dec(m.group("n"), m.group("f")),
             currency,
-            bool(_HEDGE.search(text[max(0, a - 25) : a])),
+            bool(_HEDGE.search(text, max(0, a - 25), a)),  # \b sees the real preceding text
             bool(_PER_NIGHT.match(text, b)),
         )  # fmt: skip
         for a, b, currency, m in _first_wins(found)
@@ -463,7 +466,11 @@ def merge_completion(data: dict, additions: dict, reply: str, spans: list[dict])
         anchored, _ = _anchor_price(price, reply, reply_money)
         inside = any(_inside((m.start, m.end), [span])
                      for span in _spans(reply, price["quote"]) for m in uncovered)  # fmt: skip
-        if not inside or anchored not in {(m.amount, m.currency) for m in uncovered}:
+        if (
+            not inside
+            or anchored is None
+            or anchored[:2] not in {(m.amount, m.currency) for m in uncovered}
+        ):
             errors.append("completion_outside_uncovered")
         added.append({**data["claims"][index], "price": price})
     merged = {**data, "claims": data["claims"] + added}
@@ -572,36 +579,59 @@ _PRICE_ERRORS = (
     "price_not_in_quote",
     "price_ambiguous",
     "currency_unanchored",
-    "approximate_unanchored",
     "basis_contradicts_quote",
 )
 
 
 def _anchor_price(p: dict, reply: str, reply_money: list[Money]):
-    """The grammar match an extracted price refers to, or an error code. Amount, currency
-    class and hedge are taken from the reply, and the extractor's values must agree.
-    A quote can occur more than once in the reply. Each occurrence is checked on its own
-    and the first compatible one anchors the price, so an unrelated duplicate elsewhere
-    (a "$189" fare next to a "$189/night" rate) neither supports nor contradicts it.
-    When no occurrence is compatible, the error of the one that got furthest is returned."""
+    """((amount, currency class, hedged), None) for the reply amount an extracted price
+    refers to, or (None, error code). Amount and currency class must agree with the reply.
+    The hedge is the reply's, never the extractor's flag: code owns that lexical modifier.
+    A quote can occur more than once in the reply. Each occurrence is checked on its own, so
+    an unrelated duplicate elsewhere (a "$189" fare next to a "$189/night" rate) neither
+    supports nor contradicts it. Every compatible occurrence must carry the same hedge, else
+    the price is ambiguous. When none is compatible, the error of the one that got furthest
+    is returned."""
     amount = Decimal(str(p["amount"]))
-    errors = []
+    errors, viable = [], []
     for span in _spans(reply, p["quote"]):
         hits = [m for m in reply_money if _inside((m.start, m.end), [span]) and m.amount == amount]
-        kinds = {(m.currency, m.hedged) for m in hits}
         if not hits:
             errors.append("price_not_in_quote")
-        elif len(kinds) > 1:
+        elif len({m.currency for m in hits}) > 1:
             errors.append("price_ambiguous")
-        elif (next(iter(kinds))[0] == "USD") != (p["currency"].upper() == "USD"):
+        elif (hits[0].currency == "USD") != (p["currency"].upper() == "USD"):
             errors.append("currency_unanchored")
-        elif next(iter(kinds))[1] != p["approximate"]:
-            errors.append("approximate_unanchored")
         elif p.get("basis") not in (None, "per_night") and any(m.per_night_marker for m in hits):
             errors.append("basis_contradicts_quote")
         else:
-            return (amount, next(iter(kinds))[0]), None
+            viable += hits
+    if len({m.hedged for m in viable}) > 1:
+        return None, "price_ambiguous"
+    if viable:
+        return (amount, viable[0].currency, viable[0].hedged), None
     return None, max(errors or ["price_not_in_quote"], key=_PRICE_ERRORS.index)
+
+
+def scored_data(data: dict, reply: str) -> tuple[dict | None, list[str]]:
+    """The copy of validated extraction `data` that grading reads, and the amounts whose
+    hedge scope is unresolved. In the copy each price, total and difference has `approximate`
+    set to its reply amount's hedge, so only the reply decides the 5% tolerance. `data`
+    itself, the extractor's raw output, is never changed. When the extractor flags an amount
+    approximate that the reply does not hedge before it, a hedge the grammar does not support
+    (after it, over a range or an expression) may apply: such an amount is graded exactly
+    and listed, so it can fail but never pass. None when a price does not anchor."""
+    scored, unresolved, reply_money = copy.deepcopy(data), [], money(reply)
+    items = [(c["price"], c["price"]["basis"]) for c in scored["claims"] if c["price"]]
+    items += [(t, None) for t in scored["combined_totals"] + scored["price_differences"]]
+    for item, basis in items:
+        anchored, _ = _anchor_price({**item, "basis": basis}, reply, reply_money)
+        if anchored is None:
+            return None, []
+        if item["approximate"] and not anchored[2]:
+            unresolved.append(str(item["amount"]))
+        item["approximate"] = anchored[2]
+    return scored, unresolved
 
 
 def _city_order_ok(route: dict) -> bool:
@@ -648,7 +678,7 @@ def validate_extraction(data, reply: str, diagnostics: list | None = None) -> li
         if c["price"] is not None:
             anchored, error = _anchor_price(c["price"], reply, reply_money)
             errors += [error] if error else []
-            priced.add(anchored)
+            priced.add(anchored and anchored[:2])
         if c["route"] is not None and (
             c["entity_type"] != "flight" or not _city_order_ok(c["route"])
         ):
@@ -671,7 +701,7 @@ def validate_extraction(data, reply: str, diagnostics: list | None = None) -> li
     for t in data["combined_totals"] + data["price_differences"]:
         anchored, error = _anchor_price({**t, "basis": None}, reply, reply_money)
         errors += [error] if error else []
-        priced.add(anchored)
+        priced.add(anchored and anchored[:2])
         refs = t["components"] if "components" in t else [t["subject"], t["other"]]
         errors += [e for ref in refs for e in _reference_errors({**ref, "quote": reply})]
     for part in ("no_availability_statement", "clarifying_question"):
@@ -1014,7 +1044,11 @@ def grade(case: dict, turn_index: int, observation: dict, extraction: Extraction
         )
         return _verdict(findings, offered=None, checks=checks, case=case, turn_index=turn_index)
 
-    data = extraction.data
+    data, unresolved = scored_data(extraction.data, observation["reply"])
+    if data is None:  # validated against another reply or kernel: never graded
+        findings.append(_finding("extraction_invalid", UNKNOWN, None, ["price_unanchored"]))
+        return _verdict(findings, offered=None, checks=checks, case=case, turn_index=turn_index)
+    findings += [_finding("hedge_scope_unresolved", UNKNOWN, None, a) for a in unresolved]
     called = {call["tool"] for call in observation.get("tool_calls", [])}
     truth = reference_checks(case, turn_index, called)
     offered = 0

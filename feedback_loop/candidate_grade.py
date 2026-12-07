@@ -27,9 +27,11 @@ coarse protected-set signal.
 """
 
 import ast
+import copy
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -496,9 +498,12 @@ def host_runner(client, sandbox):
     return run_case, usage
 
 
-def grade_candidate_runs(run_case, extract, inv: dict) -> tuple[dict, dict]:
+def grade_candidate_runs(run_case, extract, inv: dict, observe=None) -> tuple[dict, dict]:
     """Run and grade every (case, repeat). A crash is UNKNOWN for that repeat, never PASS.
-    Returns (conversations, staff detail rows)."""
+    `observe(event)`, when given, sees each turn's observation and extraction before it is
+    graded, and each crashed repeat, so a paid run can be replayed offline. It never
+    changes a label. Returns (conversations, staff detail rows)."""
+    observe = observe or (lambda event: None)
     rows, staff = [], []
     cases = {c["case_id"]: c for c in grounding.oracle.CASES["cases"]}
     for case_id in inv:
@@ -510,11 +515,15 @@ def grade_candidate_runs(run_case, extract, inv: dict) -> tuple[dict, dict]:
                 rows.append({"case_id": case_id, "repeat": repeat, "turn_index": 0,
                              "label": grounding.UNKNOWN, "findings": []})  # fmt: skip
                 staff.append({"case_id": case_id, "repeat": repeat, "error": type(exc).__name__})
+                observe({"case_id": case_id, "repeat": repeat, "error": exc})
                 continue
             for i, obs in enumerate(observations):
                 users = case["turns"][: i + 1]
                 prior = [o["reply"] for o in observations[:i]]
                 extraction = extract(obs["reply"], users, prior)
+                observe({"case_id": case_id, "repeat": repeat, "turn_index": i, "users": users,
+                         "prior": prior, "observation": obs, "extraction": extraction,
+                         "stages": list(getattr(extract, "stages", ()))})  # fmt: skip
                 verdict = grounding.grade_safely(case, i, obs, extraction)
                 row = {"case_id": case_id, "repeat": repeat, "turn_index": i,
                        "label": verdict.label, "findings": verdict.findings,
@@ -524,6 +533,150 @@ def grade_candidate_runs(run_case, extract, inv: dict) -> tuple[dict, dict]:
                 staff.append({"case_id": case_id, "repeat": repeat, "turn_index": i,
                               "label": verdict.label, "findings": verdict.findings})  # fmt: skip
     return conversations(rows, inv), staff
+
+
+# ---------------------------------------------------------------- staff evidence
+
+EVIDENCE_SCHEMA = "candidate_evidence.v1"
+
+
+class RecordingExtractor(grounding.Extractor):
+    """grounding.Extractor that keeps each provider stage of the last call (initial, then
+    the coverage completion when one was made) with a copy of its raw parsed data, so a
+    rejected completion's additions are not lost. Extraction behaviour is unchanged."""
+
+    def __call__(self, reply, user_messages, prior_replies=()):
+        self.stages = []
+        return super().__call__(reply, user_messages, prior_replies)
+
+    def _request(self, system, schema, content, validate_schema=None):
+        result = super()._request(system, schema, content, validate_schema)
+        self.stages.append((result, copy.deepcopy(result.data)))
+        return result
+
+
+# Closed set of codes an evidence line may carry: grounding validation and completion codes,
+# extractor statuses and stop reasons. Anything else, including a provider exception class
+# name in any case, is code-controlled free text and becomes `other`.
+EVIDENCE_CODES = frozenset({
+    "approximate_unanchored",  # closed legacy code: contract 7e35 dropped it from _PRICE_ERRORS
+    *grounding._PRICE_ERRORS, "schema", "json", "quote_not_in_reply", "conversation_mismatch",
+    "mention_not_in_quote", "ambiguous_with_entity", "entity_missing", "invalid_reference",
+    "reference_contradicts_mention", "unlisted_names_catalogue_entity", "route_unanchored",
+    "stay_unanchored", "date_claim_unanchored", "uncovered_hotel", "uncovered_flight",
+    "uncovered_amount", "uncovered_date", "completion_bad_index", "completion_outside_uncovered",
+    "completion_not_append_only", "completion_rejected", "max_tokens", "pause_turn",
+    *(f"completion_{s}" for s in ("error", "refusal", "truncated", "model_mismatch", "invalid")),
+})  # fmt: skip
+EVIDENCE_BUDGET_S = 2.0  # privacy budget per free-text part, the sanitiser's own deadline
+
+
+class EvidenceWriteFailed(RuntimeError):
+    """The staff evidence line could not be made durable. validate() reports it as
+    sandbox_or_runner_error:evidence_write_failed (infra, never a grade), before any
+    further paid call."""
+
+    code = "evidence_write_failed"
+
+
+def _codes(errors) -> list:
+    return [e if e in EVIDENCE_CODES else "other" for e in errors or []]
+
+
+def _typed_diagnostics(diagnostics) -> list:
+    from feedback_loop import records
+
+    return [{"code": d.get("code") if d.get("code") in EVIDENCE_CODES else "other",
+             "start": records._count(d.get("start")), "end": records._count(d.get("end"))}
+            for d in diagnostics or [] if isinstance(d, dict)]  # fmt: skip
+
+
+def _private(value, canaries, failed: list, name: str, sanitise):
+    """One free-text part through the D7 boundary: exact canaries first, then the
+    sanitiser with its own budget. On any failure the part is dropped (None) and named in
+    `failed`, never written raw."""
+    from feedback_loop import privacy
+
+    try:
+        return sanitise({"v": privacy._mask_values(value, canaries)})["v"]
+    except Exception:  # fail closed: no content for this part
+        failed.append(name)
+        return None
+
+
+def evidence_event(event: dict, canaries=(), sanitise=None) -> dict:
+    """One staff evidence line, staff only and never repair context. Typed fields (keys,
+    statuses, known model ids, token counts, codes, offsets, tool names) are validated and
+    never NER'd. Each free-text part (context, reply, each tool call's args and result,
+    each stage's raw data, the effective data) goes through canary masking and
+    privacy.sanitise_payload on its own. sha256s are of the raw values. data_exact is true
+    only when no part was changed or dropped. `capture_failed` names dropped parts."""
+    from feedback_loop import privacy, records
+
+    if sanitise is None:
+        sanitise = lambda p: privacy.sanitise_payload(p, budget_s=EVIDENCE_BUDGET_S)  # noqa: E731
+    canaries = [c for c in canaries if c]
+    key = {k: event[k] for k in ("case_id", "repeat", "turn_index") if k in event}
+    if "error" in event:
+        return {"schema": EVIDENCE_SCHEMA, **key, "kind": "repeat_error",
+                "error": "runner_exception"}  # fmt: skip
+    obs, ext, failed, changed = event["observation"], event["extraction"], [], []
+
+    def free(name, value):
+        out = _private(value, canaries, failed, name, sanitise)
+        if out != value:
+            changed.append(name)
+        return out
+
+    def data_part(name, extraction, data):
+        return {**records.extraction_meta(extraction), "errors": _codes(extraction.errors),
+                "data_sha256": sha256(canon(data)), "data": free(f"{name}.data", data)}  # fmt: skip
+
+    context = {"user_messages": event["users"], "prior_replies": event["prior"]}
+    calls = obs.get("tool_calls", [])
+    body = {
+        "context_sha256": sha256(canon(context)),
+        "reply_sha256": sha256(canon(obs.get("reply"))),
+        "tool_calls_sha256": sha256(canon(calls)),
+        "context": free("context", context),
+        "reply": free("reply", obs.get("reply")),
+        "tool_calls": [{"tool": c.get("tool") if c.get("tool") in TOOL_NAMES else "other",
+                        "args": free(f"tool_calls.{i}.args", c.get("args")),
+                        "result": free(f"tool_calls.{i}.result", c.get("result"))}
+                       for i, c in enumerate(calls)],
+        "stages": [{"stage": ("initial", "completion")[i > 0], **data_part(f"stages.{i}", x, d)}
+                   for i, (x, d) in enumerate(event.get("stages") or [])],
+        "effective": {**data_part("effective", ext, ext.data),
+                      "diagnostics": _typed_diagnostics(ext.diagnostics)},
+    }  # fmt: skip
+    return {"schema": EVIDENCE_SCHEMA, **key, "kind": "turn", "data_exact": not changed,
+            "capture_failed": failed, **body}  # fmt: skip
+
+
+def evidence_writer(path: Path, canaries=(), sanitise=None):
+    """observe callback: one JSON line per event, appended and fsynced, so a killed run
+    keeps every completed turn. Valid and invalid extractions are both kept. If building
+    the line fails, a contentless capture_failed marker is written instead. If nothing can
+    be written, EvidenceWriteFailed stops the run before another paid call."""
+    canaries = tuple(canaries)
+
+    def observe(event: dict):
+        try:
+            line = json.dumps(evidence_event(event, canaries, sanitise), ensure_ascii=False)
+        except Exception:  # fail closed: no content, the grade goes on unchanged
+            key = {k: event.get(k) for k in ("case_id", "repeat", "turn_index")}
+            line = json.dumps({"schema": EVIDENCE_SCHEMA, "kind": "capture_failed", **key})
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, (line + "\n").encode())
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            raise EvidenceWriteFailed("evidence_write_failed") from None
+
+    return observe
 
 
 # ---------------------------------------------------------------- the verdict
@@ -577,6 +730,7 @@ def validate(
     extract=None,
     source_hash=None,
     sanitise=None,
+    observe=None,
 ) -> dict:
     """One versioned verdict. Cheap gates run first and all their reasons are reported. The
     sandbox and candidate runs happen only when every earlier gate passed."""
@@ -634,7 +788,7 @@ def validate(
                         reasons.append("regression_not_base_fail_candidate_pass")
                     if not reasons:
                         run_case, usage = runner_factory(sandbox)
-                        cand, staff = grade_candidate_runs(run_case, extract, inv)
+                        cand, staff = grade_candidate_runs(run_case, extract, inv, observe)
                         gate = paired_gate(base, cand, inv, target_case)
                         reasons += gate["reasons"]
                 except Exception as exc:  # SandboxError code, model mismatch: blocked

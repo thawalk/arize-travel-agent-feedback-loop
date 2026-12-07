@@ -1,0 +1,242 @@
+"""CONTROL: the report-only path for a BLOCKED proposal. Synthetic verdicts only."""
+
+import io
+import json
+import subprocess
+import zipfile
+
+import pytest
+import report_repair_proposal as rrp
+from test_publisher import PATCH, git, merged, repo  # noqa: F401  (fixtures)
+
+from feedback_loop import candidate_grade as cg
+
+BASE = "a" * 40
+
+
+def row(base, cand, inconclusive=0):
+    return {"base": {"passes": base, "repeats": 3, "inconclusive": 0, "withheld": 0},
+            "candidate": {"passes": cand, "repeats": 3, "inconclusive": inconclusive,
+                          "withheld": 0}}  # fmt: skip
+
+
+def verdict(base_sha=BASE, **over):
+    body = {
+        "kind": "candidate_verdict", "grade_version": cg.GRADE_VERSION, "verdict": "BLOCKED",
+        "blocking_reasons": ["inconclusive:HX"], "incident_id": "I-0001", "base_sha": base_sha,
+        "patch_sha256": cg.sha256(PATCH), "target_case": "G16",
+        "inventory": {"repeats": 3, "cases": {"G16": {"split": "dev", "turns": 1},
+                                              "HX": {"split": "held_out", "turns": 1}}},
+        "unit": {"status": "passed"}, "regression": {"base": "failed", "candidate": "passed"},
+        "invariants": {"status": "passed", "failures": []},
+        "per_case": {"G16": row(0, 3), "HX": row(0, 0, inconclusive=2)},
+        "coverage": {"cases_graded": 2, "cases_planned": 2, "base_complete": True,
+                     "candidate_complete": False},
+        **over,
+    }  # fmt: skip
+    return cg.seal(body, "verdict_sha256")
+
+
+RUN = {"display_title": "feedback-loop I-0001 4beb36814e4cdce6", "head_sha": BASE,
+       "html_url": "https://example.test/runs/1"}  # fmt: skip
+
+
+def test_blocked_only_by_inconclusive_coverage_is_eligible_and_body_hides_held_out():
+    v = verdict()
+    assert rrp.eligibility(v, cg.repair_view(v), RUN) == []
+    body = rrp.pr_body(v, RUN, "c" * 40, "d" * 40)
+    assert body.startswith("**NOT ACCEPTED - evaluation coverage incomplete**")
+    assert "HX" not in body and "G16: base 0/3 -> candidate 3/3" in body
+    assert "Protected evaluation coverage incomplete: yes" in body
+
+
+@pytest.mark.parametrize("over, reason", [
+    ({"verdict": "ACCEPT", "blocking_reasons": []}, "verdict_accept_handled_by_feedback_loop"),
+    ({"blocking_reasons": ["inconclusive:HX", "unit_failed"]},
+     "blocked_for_more_than_inconclusive_coverage"),
+    ({"regression": {"base": "passed", "candidate": "passed"}},
+     "regression_not_base_fail_candidate_pass"),
+    ({"per_case": {"G16": row(0, 3), "HX": row(3, 1, inconclusive=2)}},
+     "previously_passing_case_regressed"),
+    ({"per_case": {"G16": row(0, 2), "HX": row(0, 0, inconclusive=2)}}, "target_not_fixed"),
+    ({"base_sha": "b" * 40}, "verdict_base_is_not_run_head"),
+])  # fmt: skip
+def test_anything_beyond_inconclusive_coverage_is_refused(over, reason):
+    v = verdict(**over)
+    assert reason in rrp.eligibility(v, cg.repair_view(v), RUN)
+
+
+def test_tampered_verdict_or_artifact_is_refused():
+    v = verdict()
+    assert rrp.eligibility({**v, "verdict": "ACCEPT"}, cg.repair_view(v), RUN) == [
+        "verdict_seal_invalid"
+    ]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(f"{v['verdict_sha256']}.json", json.dumps(v))
+        z.writestr("../evil.json", "{}")
+    with pytest.raises(ValueError, match="artifact_members_unexpected"):
+        rrp.read_artifact(buf.getvalue())
+
+
+def test_candidate_must_be_the_graded_patch_on_the_graded_base(repo):  # noqa: F811
+    root, base, cand = repo
+    graded = subprocess.run(
+        ["git", "-C", str(root), "diff", "--binary", "--full-index", base, cand],
+        capture_output=True,
+        check=True,
+    ).stdout  # same as the workflow
+    good = verdict(base_sha=base, patch_sha256=cg.sha256(graded))
+    assert rrp.candidate_reasons(root, good, cand) == []
+    assert rrp.candidate_reasons(root, verdict(base_sha=cand), cand) == [
+        "candidate_parent_is_not_graded_base"
+    ]
+    (root / "agent").mkdir(exist_ok=True)
+    (root / "agent/prompt.py").write_text("X = 1\n")
+    git(root, "commit", "-qam", "touches prompt")
+    other = git(root, "rev-parse", "HEAD")
+    reasons = rrp.candidate_reasons(root, verdict(base_sha=cand), other)
+    assert "candidate_patch_differs" in reasons and "path_not_allowed:agent/prompt.py" in reasons
+
+
+def test_merge_candidate_with_the_graded_base_as_second_parent_is_reportable(merged):  # noqa: F811
+    root, main, old_tip, cand = merged
+    graded = subprocess.run(["git", "-C", str(root), "diff", "--binary", "--full-index", main,
+                             cand], capture_output=True, check=True).stdout  # fmt: skip
+    assert rrp.candidate_reasons(root, verdict(main, patch_sha256=cg.sha256(graded)), cand) == []
+    assert rrp.candidate_reasons(root, verdict(old_tip), cand) != []  # diff would not be the patch
+    octopus = git(root, "commit-tree", "-p", old_tip, "-p", main, "-p", cand, "-m", "o",
+                  f"{cand}^{{tree}}")  # fmt: skip
+    assert rrp.candidate_reasons(root, verdict(main), octopus) == [
+        "candidate_parent_is_not_graded_base"
+    ]
+
+
+CAND, PULLS = "c" * 40, f"repos/{rrp.REPO}/pulls?state=open&head=thawalk:repair/I-0001&per_page=100"
+
+
+def bot_pr(**over):
+    return {"html_url": f"https://github.com/{rrp.REPO}/pull/3", "state": "open", "draft": True,
+            "user": {"login": "github-actions[bot]"},
+            "base": {"ref": "main", "repo": {"full_name": rrp.REPO}},
+            "head": {"ref": "repair/I-0001", "sha": CAND, "repo": {"full_name": rrp.REPO}},
+            **over}  # fmt: skip
+
+
+def zipped(v, extra=()):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(f"{v['verdict_sha256']}.json", json.dumps(v))
+        z.writestr(f"{v['verdict_sha256']}.repair.json", json.dumps(cg.repair_view(v)))
+        for name in extra:
+            z.writestr(name, '{"secret": "held-out evidence"}\n')
+    return buf.getvalue()
+
+
+@pytest.fixture
+def fake_gh(monkeypatch):
+    """Offline GitHub: REST reads from a dict, `gh pr create` recorded, nothing networked."""
+    v = verdict()
+    run = {**RUN, "id": 1, "workflow_id": rrp.WORKFLOW_ID, "path": rrp.WORKFLOW_PATH,
+           "repository": {"full_name": rrp.REPO}, "event": "workflow_dispatch",
+           "head_branch": "main", "status": "completed"}  # fmt: skip
+    api = {f"repos/{rrp.REPO}/actions/runs/1": run,
+           f"repos/{rrp.REPO}/actions/runs/1/artifacts?per_page=100": {"artifacts": [
+               {"id": 5, "name": "staff-verdict-I-0001-4beb36814e4cdce6"}]},
+           f"repos/{rrp.REPO}/git/ref/heads/repair/I-0001": {"object": {"sha": CAND}},
+           f"repos/{rrp.REPO}/git/ref/heads/main": {"object": {"sha": "d" * 40}},
+           PULLS: [], f"repos/{rrp.REPO}/pulls/3": bot_pr(), "zip": zipped(v)}  # fmt: skip
+    downloads = []
+
+    def gh_api(path, raw=False):
+        if raw:
+            downloads.append(path)
+            return api["zip"]
+        return api[path]
+
+    monkeypatch.setattr(rrp, "gh_api", gh_api)
+    api["downloads"] = downloads
+    monkeypatch.setattr(rrp, "_fetch", lambda root, head: CAND)
+    monkeypatch.setattr(rrp, "candidate_reasons", lambda root, body, sha: [])
+    created = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kw):
+        if cmd[:2] != ["gh", "pr"]:
+            return real_run(cmd, **kw)  # local `git init` of the temp dir only
+        created.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd, 0, f"{api[f'repos/{rrp.REPO}/pulls/3']['html_url']}\n"
+        )
+
+    monkeypatch.setattr(rrp.subprocess, "run", fake_run)
+    return api, created
+
+
+@pytest.mark.parametrize("over, code, status", [
+    ({}, 0, "deduplicated"),
+    ({"draft": False}, 1, "needs_human"),
+    ({"base": {"ref": "release", "repo": {"full_name": rrp.REPO}}}, 1, "needs_human"),
+    ({"head": {"ref": "repair/I-0001", "sha": CAND, "repo": {"full_name": "x/fork"}}}, 1,
+     "needs_human"),
+    ({"head": {"ref": "repair/I-0001", "sha": "e" * 40, "repo": {"full_name": rrp.REPO}}}, 1,
+     "needs_human"),
+    ({"user": {"login": "thawalk"}}, 1, "needs_human"),
+])  # fmt: skip
+def test_only_the_exact_bot_draft_is_reused_anything_else_needs_a_human(
+    fake_gh, capsys, over, code, status
+):
+    api, created = fake_gh
+    api[PULLS] = [bot_pr(**over)]
+    assert rrp.main(["--run-id", "1"]) == code
+    assert json.loads(capsys.readouterr().out)["status"] == status
+    assert created == []  # never creates, readies, closes or edits someone else's PR
+
+
+@pytest.mark.parametrize("readback, code, status", [
+    ({}, 0, "draft_opened"),
+    ({"draft": False}, 1, "needs_human"),
+    ({"head": {"ref": "repair/I-0001", "sha": "e" * 40, "repo": {"full_name": rrp.REPO}}}, 1,
+     "needs_human"),
+])  # fmt: skip
+def test_new_draft_is_claimed_only_after_its_identity_reads_back(
+    fake_gh, capsys, readback, code, status
+):
+    api, created = fake_gh
+    api[f"repos/{rrp.REPO}/pulls/3"] = bot_pr(**readback)
+    assert rrp.main(["--run-id", "1"]) == code
+    assert json.loads(capsys.readouterr().out)["status"] == status
+    assert (
+        len(created) == 1 and created[0][:3] == ["gh", "pr", "create"] and "--draft" in created[0]
+    )
+
+
+@pytest.mark.parametrize("member, ok", [
+    ("{h}.evidence.jsonl", True),
+    ("{other}.evidence.jsonl", False),
+    ("evidence-123.jsonl", False),
+    ("../{h}.evidence.jsonl", False),
+])  # fmt: skip
+def test_matching_evidence_sidecar_is_allowed_but_never_read(fake_gh, capsys, member, ok):
+    api, _ = fake_gh
+    v = verdict()
+    api["zip"] = zipped(v, [member.format(h=v["verdict_sha256"], other="f" * 64)])
+    assert rrp.main(["--run-id", "1", "--dry-run"]) == (0 if ok else 1)
+    out = capsys.readouterr().out
+    assert ("eligible_dry_run" in out) is ok and "held-out evidence" not in out
+
+
+@pytest.mark.parametrize("size, ok", [
+    (3569, True),
+    (rrp.MAX_ZIP + 1, False),
+    (0, False),
+    (True, False),
+    ("3569", False),
+])  # fmt: skip
+def test_artifact_size_is_checked_before_the_zip_is_downloaded(fake_gh, capsys, size, ok):
+    api, _ = fake_gh
+    art = api[f"repos/{rrp.REPO}/actions/runs/1/artifacts?per_page=100"]["artifacts"][0]
+    art["size_in_bytes"] = size
+    assert rrp.main(["--run-id", "1", "--dry-run"]) == (0 if ok else 1)
+    assert ("artifact_size_out_of_bounds" in capsys.readouterr().out) is not ok
+    assert len(api["downloads"]) == (1 if ok else 0)

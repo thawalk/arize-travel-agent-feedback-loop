@@ -559,3 +559,88 @@ def test_malformed_batch_blocks_never_passes(mangle, reason):
     box.run_tool_lines = lambda calls, source="candidate": mangle(real(calls, source))
     result = cg.boundary_check(box)
     assert result["status"] == "failed" and any(f.startswith(reason) for f in result["failures"])
+
+
+# ---------------------------------------------------------------- staff evidence, CONTROL
+
+
+def test_evidence_keeps_each_turns_raw_stages_before_grading_and_replays(tmp_path):
+    """CONTROL fake provider: repeat 1 completes validly, repeat 2's completion is rejected,
+    repeat 3 crashes. Every event is on disk before its grade, with the raw initial and
+    completion data, so the effective data replays to the same validator result."""
+    from test_grounding import SeqClient, _g4, _stay
+
+    reply, initial = _g4("~$516")
+    good = {"prices": [{"claim_index": 0, "price": _stay(516, "~$516", True)["price"]}]}
+    bad = {"prices": [{"claim_index": 3, "price": _stay(516, "~$516", True)["price"]}]}
+    client = SeqClient(*map(json.dumps, (initial, good, initial, bad)))
+    extract, path = cg.RecordingExtractor(client), tmp_path / "evidence.jsonl"
+    observe, seen = cg.evidence_writer(path), []
+
+    def run_case(case):
+        if len(seen) == 2:
+            raise RuntimeError("CONTROL")
+        return [{"reply": reply, "tool_calls": [{"tool": "search_hotels", "args": {}}]}]
+
+    def graded(case, i, obs, ext):
+        seen.append(len(path.read_text().splitlines()))  # the event is already durable
+        return grounding.Verdict("PASS", [], "CONTROL")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(grounding, "grade_safely", graded)
+        cg.grade_candidate_runs(run_case, extract, {"G4": INV["G4"]}, observe)
+    ok, rejected, crashed = [json.loads(x) for x in path.read_text().splitlines()]
+    assert seen == [1, 2] and crashed["kind"] == "repeat_error" and crashed["repeat"] == 3
+    assert [s["stage"] for s in ok["stages"]] == ["initial", "completion"]
+    assert ok["stages"][0]["data"] == initial and ok["stages"][1]["data"] == good
+    assert rejected["stages"][1]["data"] == bad and rejected["effective"]["data"] == initial
+    assert rejected["effective"]["status"] == "invalid" and ok["effective"]["status"] == "ok"
+    for row in (ok, rejected):
+        eff = row["effective"]
+        assert row["data_exact"] and eff["data_sha256"] == cg.sha256(cg.canon(eff["data"]))
+        assert eff["usage"]["output_tokens"] == 120 and eff["model"] == "claude-opus-5-5"
+        assert row["reply"] == reply and row["reply_sha256"] == cg.sha256(cg.canon(reply))
+        again = grounding.validate_extraction(eff["data"], row["reply"])
+        assert ("invalid" if again else "ok") == eff["status"]
+
+
+def test_evidence_masks_free_pii_keeps_typed_fields_and_never_writes_raw(tmp_path):
+    """Public PII that is not a canary is masked by the standing sanitiser, a lower snake
+    case exception name is `other`, while a known model id and a phone-shaped token count
+    stay exact. A sanitiser failure drops only that part. A write failure stops the run."""
+    key, pii = "sk-ant-FLCANARY-not-a-real-key-000000", "jane.doe@example.com"
+    usage = dict.fromkeys(("input_tokens", "output_tokens", "cache_read_input_tokens",
+                           "cache_creation_input_tokens"), 4155550134)  # fmt: skip
+    ext = grounding.Extraction(
+        "invalid", data={"note": f"mail {pii}"}, model="claude-opus-5-5", usage=usage,
+        errors=["approximate_unanchored", "uncovered_amount", "flcanary_private_class"],
+        diagnostics=[{"code": "uncovered_amount", "start": 3, "end": 9}],
+    )  # fmt: skip
+    event = {"case_id": "G8", "repeat": 2, "turn_index": 1, "users": ["u", "v"],
+             "prior": [f"r1 {key}"], "observation": {"reply": f"Reach me at {pii}"},
+             "extraction": ext, "stages": [(ext, ext.data)]}  # fmt: skip
+    path = tmp_path / "evidence.jsonl"
+    cg.evidence_writer(path, canaries=(key,))(event)
+    text = path.read_text()
+    assert pii not in text and key not in text and "flcanary" not in text
+    row = json.loads(text)
+    eff = row["effective"]
+    assert row["data_exact"] is False and row["capture_failed"] == []
+    assert eff["errors"] == ["approximate_unanchored", "uncovered_amount", "other"]
+    assert eff["model"] == "claude-opus-5-5" and eff["usage"]["input_tokens"] == 4155550134
+    assert eff["diagnostics"] == [{"code": "uncovered_amount", "start": 3, "end": 9}]
+    assert eff["data_sha256"] == cg.sha256(cg.canon(ext.data))  # of the raw data
+
+    def broken(payload):
+        raise RuntimeError(pii)
+
+    cg.evidence_writer(path, sanitise=broken)(event)
+    dropped = json.loads(path.read_text().splitlines()[1])
+    assert pii not in path.read_text() and dropped["reply"] is None
+    assert "reply" in dropped["capture_failed"] and dropped["effective"]["data"] is None
+    with pytest.raises(cg.EvidenceWriteFailed) as failed:
+        cg.evidence_writer(tmp_path, sanitise=lambda p: p)(event)  # a directory: no write
+    assert failed.value.code == "evidence_write_failed" and str(tmp_path) not in str(failed.value)
+    verdict = {"unit": {"status": "passed"}, "verdict": "BLOCKED",
+               "blocking_reasons": ["sandbox_or_runner_error:evidence_write_failed"]}  # fmt: skip
+    assert grade_candidate.statuses(verdict)["gate"] == "error"
