@@ -938,10 +938,84 @@ def _extractor(kind: str):
     return grounding.Extractor(client)
 
 
+SAMPLING_IDENTITY = ("model", "effort", "max_tokens", "prompt_sha256", "schema_sha256")
+
+
+def cached_extractions(label: str, source: dict, runs: list[dict]) -> tuple[dict, dict]:
+    """Saved raw extractions of a sealed opus grade of the same capture, for a zero-call
+    replay under the current deterministic kernel. Only `extraction.data` and the resolved
+    model are reused. Validity, findings and labels are recomputed. Refuses, before any
+    write, unless the sampling identity equals the compiled extractor and every capture turn
+    has exactly one row bound by key, trace and span, with raw data for completed turns."""
+    grade_dir = OUT / label
+    manifest = _verified(grade_dir / "grade.json", "grade_sha256", "grade")
+    raw = (grade_dir / "grades.jsonl").read_bytes()
+    src = manifest["source"]
+    if manifest.get("schema") != GRADE_SCHEMA or manifest.get("extractor") != "opus":
+        raise SystemExit(f"{label}: not a {GRADE_SCHEMA} opus grade")
+    if (src.get("capture_sha256"), src.get("files_sha256")) != (
+        source["capture_sha256"],
+        source["files_sha256"],
+    ):
+        raise SystemExit(f"{label}: graded another capture")
+    sampled, live = manifest["judge"]["extractor"], grounding.contract()["extractor"]
+    drift = [k for k in SAMPLING_IDENTITY if sampled.get(k) != live.get(k)]
+    if drift:
+        raise SystemExit(f"{label}: sampling identity differs from the compiled extractor {drift}")
+    turns = {(r["case_id"], r["repeat"], t["turn_index"]): t for r in runs for t in r["turns"]}
+    by_key = {}
+    for line in raw.decode().splitlines():
+        row = json.loads(line)
+        key = (row["case_id"], row["repeat"], row["turn_index"])
+        if key in by_key or row.get("judge_sha256") != manifest["judge"]["contract_sha256"]:
+            raise SystemExit(f"{label}: duplicate or foreign row {key}")
+        by_key[key] = row
+    if set(by_key) != set(turns):
+        raise SystemExit(f"{label}: rows do not cover exactly the capture turns")
+    usage = dict.fromkeys(records.USAGE_KEYS, 0)
+    for key, row in by_key.items():
+        t, x = turns[key], row.get("extraction") or {}
+        if (row.get("trace_id"), row.get("span_id")) != (t.get("trace_id"), t.get("root_span_id")):
+            raise SystemExit(f"{label}: row {key} is bound to another trace")
+        if t["status"] == "completed" and (
+            not isinstance(x.get("data"), dict) or x.get("model") != live["model"]
+        ):
+            raise SystemExit(f"{label}: row {key} has no raw {live['model']} extraction")
+        for k in usage:
+            usage[k] += (x.get("usage") or {}).get(k) or 0
+    provenance = {
+        "run_label": label,
+        "grade_sha256": manifest["grade_sha256"],
+        "files_sha256": {
+            "grade.json": _sha((grade_dir / "grade.json").read_bytes()),
+            "grades.jsonl": _sha(raw),
+        },
+        "contract_sha256": manifest["judge"]["contract_sha256"],
+        "source_commit": manifest.get("source_commit"),
+        "sampling": sampled,
+        "source_model_calls": sum(
+            isinstance(r["extraction"].get("data"), dict) for r in by_key.values()
+        ),
+        "source_usage": usage,
+        "operator_provider_calls": 0,
+        "reused": "extraction.data and resolved model only, re-validated and re-graded",
+    }
+    return provenance, by_key
+
+
+def _replayed(row: dict, reply: str) -> grounding.Extraction:
+    """A saved raw extraction through the current validator. Usage stays None: no new call."""
+    data, diagnostics = row["extraction"]["data"], []
+    errors = grounding.validate_extraction(data, reply, diagnostics)
+    status, model = "invalid" if errors else "ok", row["extraction"]["model"]
+    return grounding.Extraction(status, data, errors, model, diagnostics=diagnostics)
+
+
 def grade(args, extract=None) -> int:
     """Grade a verified capture into a separate, versioned grade run. No agent calls."""
-    if args.from_run == args.run_label:
-        raise SystemExit("grade into its own run label, never into the capture directory")
+    cached_from = getattr(args, "extractions_from", None)
+    if args.from_run == args.run_label or cached_from == args.run_label:
+        raise SystemExit("grade into its own run label, never into a source directory")
     capture, runs, records, files = load_capture(OUT / args.from_run)
     source = {
         "kind": "capture",
@@ -951,9 +1025,14 @@ def grade(args, extract=None) -> int:
         "requested_model": capture["compat"]["agent"]["requested_model"],
         "files_sha256": files,
     }
+    cache = None
+    if cached_from:
+        provenance, cache = cached_extractions(cached_from, source, runs)
+        source = {**source, "extractions": provenance}
     grade_dir = OUT / args.run_label
-    manifest = grade_manifest(grade_dir, source, args.extractor)
-    extract = extract or _extractor(args.extractor)
+    manifest = grade_manifest(grade_dir, source, "cached" if cache else args.extractor)
+    if cache is None:
+        extract = extract or _extractor(args.extractor)
     judge = manifest["judge"]["contract_sha256"]
     graded = {
         (g["case_id"], g["repeat"], g["turn_index"])
@@ -972,6 +1051,9 @@ def grade(args, extract=None) -> int:
             else:
                 record = records[t["turn_id"]]
                 observation, users = observation_from_record(record)
+                if cache is not None:
+                    saved = cache[(key["case_id"], key["repeat"], key["turn_index"])]
+                    extract = lambda reply, _users, saved=saved: _replayed(saved, reply)  # noqa: E731
                 row = _grade_row(
                     key, manifest, observation, users, extract, record.get("privacy_status")
                 )
@@ -1138,6 +1220,10 @@ def main(argv=None) -> int:
         p.add_argument("--run-label", required=True)
         if name == "grade":
             p.add_argument("--from-run", required=True, help="capture run label to read")
+            p.add_argument(
+                "--extractions-from",
+                help="sealed opus grade label: replay its saved raw extractions, zero model calls",
+            )
         p.add_argument("--extractor", choices=["stub", "opus"], default="stub")
         if name == "grade-ax":
             p.add_argument("--case", required=True)

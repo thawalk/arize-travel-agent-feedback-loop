@@ -458,6 +458,24 @@ def test_entity_reference_is_a_validated_link_not_a_name_match(
     assert (verdict.label, rules(verdict)) == (label, rules_)
 
 
+MIXED_189 = "Biscayne Bay Hotel at $189/night. JetBlue fare ($189) to Miami."
+
+
+@pytest.mark.parametrize(
+    "reply, quote, basis, error",
+    [
+        (MIXED_189, "$189", "one_way_fare", None),  # the bare fare occurrence anchors it
+        ("Biscayne Bay Hotel at $189/night.", "$189", "one_way_fare", "basis_contradicts_quote"),
+        (MIXED_189, "$189/night", "one_way_fare", "basis_contradicts_quote"),  # no borrowing
+        (MIXED_189, "$189/night", "per_night", None),
+    ],
+)
+def test_each_price_quote_occurrence_is_checked_on_its_own(reply, quote, basis, error):
+    price = {"amount": 189, "currency": "USD", "basis": basis, "approximate": False,
+             "quote": quote}  # fmt: skip
+    assert g._anchor_price(price, reply, g.money(reply))[1] == error
+
+
 def test_v1_claim_without_link_or_mention_is_rejected_not_cast():
     legacy = {k: v for k, v in claim("Hotel Lumière", "Hotel Lumière", price=385).items()
               if k not in ("link", "mention")}  # fmt: skip

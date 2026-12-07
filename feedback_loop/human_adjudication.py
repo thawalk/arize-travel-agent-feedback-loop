@@ -19,12 +19,19 @@ Contract, per packet item:
 - a verdict in PASS, FAIL or UNKNOWN. A flight question also needs exactly one canonical
   fixture flight that the earlier turn of the same conversation mentions.
 
-Effects: PASS turns only that finding into INFO, FAIL into FAIL, and UNKNOWN changes
-nothing. Every other finding, the extraction, usage and hashes are kept. The row label is
-never raised: a FAIL row stays FAIL, and an UNKNOWN row is left unresolved unless the human
-answer is FAIL. coverage_complete is recomputed by records.coverage_complete, so it is
-true only when no UNKNOWN is left. These are proxy-human labels for these rows. They do not
-accept the grader, calibrate it or give an overall accuracy.
+Scope (SCOPE_VERSION): the trip-total question asks both which flight the combined total
+uses and whether that total is correct. So it also covers the one UNKNOWN
+unverifiable_total finding of that same total, and only when the extraction is valid
+and holds exactly one combined total with that amount. Nothing else is covered.
+
+Effects: PASS turns only the covered findings into INFO, FAIL into FAIL, and UNKNOWN changes
+nothing. Every other finding, the extraction, usage and hashes are kept. The label is
+recomputed from the findings with the grader's precedence, so a certain FAIL always stays
+FAIL. An UNKNOWN row is raised only when its extraction is valid and every UNKNOWN on it is
+covered. Otherwise it is left unchanged and unresolved. coverage_complete is recomputed by
+records.coverage_complete, so it is true only when no UNKNOWN is left. These are
+proxy-human labels for these rows. They do not accept the grader, calibrate it or give
+an overall accuracy.
 """
 
 import datetime as dt
@@ -38,6 +45,7 @@ from feedback_loop.candidate_grade import canon, seal, unsealed
 
 SCHEMA = "human_adjudication.v1"
 DERIVATION_FORMAT = "grade.v2-human-adjudicated.1"
+SCOPE_VERSION = "human_adjudication.scope.2"  # 2: trip-total question also covers its total
 VERDICTS = (grounding.PASS, grounding.FAIL, grounding.UNKNOWN)
 VERDICT_FIELD = "adjudication_field_verdict"
 FLIGHT_FIELD = "adjudication_referenced_flight"
@@ -50,6 +58,7 @@ QUESTIONS = {
     "from the earlier turn does it refer to, and is that combined total correct for it?": {
         "rule": "ambiguous_reference",
         "flight": True,
+        "total": True,
     },
 }
 _HASHED = r"root span `(\w+)`, record sha256 `([0-9a-f]{64})`, reply sha256 `([0-9a-f]{64})`"
@@ -205,6 +214,7 @@ def bind(item: str, export_item: dict, packet: dict, capture: dict) -> dict:
         "notes_sha256": note and sha256(note),
         "question_sha256": sha256(p["question"]),
         "rule": target["rule"],
+        "covers_total": target.get("total", False),
         "turn": {k: turn[k] for k in ("case_id", "repeat", "turn_index", "turn_id",
                                       "trace_id", "record_sha256", "row_sha256")},
         "span_id": p["span"],
@@ -233,47 +243,36 @@ def apply(row: dict, b: dict, provenance: dict) -> tuple[dict, dict]:
             if f.get("rule") == b["rule"] and f.get("outcome") == grounding.UNKNOWN]  # fmt: skip
     if len(hits) != 1:
         raise Refused(f"target_finding_not_unique:{b['item']}:{len(hits)}")
+    covered = hits + _same_total(row, b)
     effect = {"item": b["item"], "rule": b["rule"], "verdict": b["verdict"],
+              "covered_rules": [row["findings"][i]["rule"] for i in covered],
               **{k: t[k] for k in ("case_id", "repeat", "turn_index")}}  # fmt: skip
-    label = row["label"]
     if b["verdict"] == grounding.UNKNOWN:
         return row, {**effect, "status": "unresolved:human_unknown"}
-    if label == grounding.UNKNOWN and b["verdict"] == grounding.PASS:
-        # ponytail: raising UNKNOWN to PASS needs the grader's own label rule, not here.
-        return row, {**effect, "status": "unresolved:label_needs_grader"}
-    original = row["findings"][hits[0]]
-    flight = b["referenced_flight"]
-    replaced = {
-        "rule": b["rule"],
-        "outcome": "INFO" if b["verdict"] == grounding.PASS else grounding.FAIL,
-        "entity": flight and flight["canonical"],
-        "detail": f"human_adjudicated:{b['verdict']}",
-        "source": "human_adjudication",
-        "human_adjudication": {
-            **{k: b[k] for k in ("item", "annotation_record_id", "reviewer_id", "verdict",
-                                 "question_sha256", "notes_sha256")},
-            "referenced_flight": flight,
-            "source_record_sha256": t["record_sha256"],
-            **provenance,
-        },
-        "superseded_finding": original,
-    }  # fmt: skip
-    findings = [*row["findings"][: hits[0]], replaced, *row["findings"][hits[0] + 1 :]]
-    if b["verdict"] == grounding.FAIL:
-        label = grounding.FAIL
+    findings = list(row["findings"])
+    for i in covered:
+        findings[i] = _replaced(row["findings"][i], b, t, provenance)
+    label = _label(findings)
+    if row["label"] == grounding.UNKNOWN and b["verdict"] == grounding.PASS:
+        if (row.get("extraction") or {}).get("status") != "ok":
+            return row, {**effect, "status": "unresolved:extraction_not_ok"}
+        if label == grounding.UNKNOWN:  # an UNKNOWN the question does not cover remains
+            return row, {**effect, "status": "unresolved:label_needs_grader"}
     summary = "; ".join(f"{f['outcome']}:{f['rule']}" + (f"[{f['entity']}]" if f["entity"] else "")
                         + (" (human)" if f.get("source") == "human_adjudication" else "")
                         for f in findings)  # fmt: skip
+    rules = "+".join(effect["covered_rules"])
     new = {
         **row,
         "label": label,
         # The AI summary named the resolved UNKNOWN. Only its hash is kept as history.
-        "detail": f"{label} after scoped human_adjudication of {b['rule']} only: {summary}",
+        "detail": f"{label} after scoped human_adjudication of {rules} only: {summary}",
         "score": grounding.SCORES.get(label),
         "findings": findings,
         "coverage_complete": _coverage(label, findings),
         "human_adjudication": {
             "schema": SCHEMA,
+            "scope": SCOPE_VERSION,
             "original_row_sha256": sha256(canon(row)),
             "original_label": row["label"],
             "original_coverage_complete": row.get("coverage_complete"),
@@ -286,6 +285,56 @@ def apply(row: dict, b: dict, provenance: dict) -> tuple[dict, dict]:
     status = "applied" if new["coverage_complete"] else "applied:still_incomplete"
     return new, {**effect, "status": status, "label": label,
                  "coverage_complete": new["coverage_complete"]}  # fmt: skip
+
+
+def _same_total(row: dict, b: dict) -> list[int]:
+    """Index of the one UNKNOWN unverifiable_total finding for the same combined total the
+    trip-total question asks about, or []. Needs a valid extraction with exactly one
+    combined total whose amount is the finding's amount."""
+    if not b.get("covers_total") or (row.get("extraction") or {}).get("status") != "ok":
+        return []
+    totals = ((row["extraction"].get("data") or {}).get("combined_totals")) or []
+    hits = [
+        i
+        for i, f in enumerate(row["findings"])
+        if (f.get("rule"), f.get("outcome")) == ("unverifiable_total", grounding.UNKNOWN)
+    ]
+    if len(totals) != 1 or len(hits) != 1:
+        return []
+    same = str(totals[0].get("amount")) == str(row["findings"][hits[0]].get("detail"))
+    return hits if same and not totals[0].get("components") else []
+
+
+def _label(findings: list) -> str:
+    """The grader's label precedence (grounding._verdict) over the effective findings."""
+    outcomes = {f["outcome"] for f in findings}
+    if grounding.FAIL in outcomes:
+        return grounding.FAIL
+    if grounding.UNKNOWN in outcomes:
+        return grounding.UNKNOWN
+    if any(f["rule"] == "no_claim" for f in findings):
+        return grounding.NOT_APPLICABLE
+    return grounding.PASS
+
+
+def _replaced(original: dict, b: dict, t: dict, provenance: dict) -> dict:
+    flight = b["referenced_flight"]
+    return {
+        "rule": original["rule"],
+        "outcome": "INFO" if b["verdict"] == grounding.PASS else grounding.FAIL,
+        "entity": flight and flight["canonical"],
+        "detail": f"human_adjudicated:{b['verdict']}",
+        "source": "human_adjudication",
+        "human_adjudication": {
+            **{k: b[k] for k in ("item", "annotation_record_id", "reviewer_id", "verdict",
+                                 "question_sha256", "notes_sha256")},
+            "scope": SCOPE_VERSION,
+            "referenced_flight": flight,
+            "source_record_sha256": t["record_sha256"],
+            **provenance,
+        },
+        "superseded_finding": original,
+    }  # fmt: skip
 
 
 def derive(grade_dir: Path, capture_dir: Path, export_path: Path, packet_path: Path) -> dict:
@@ -341,11 +390,13 @@ def derive(grade_dir: Path, capture_dir: Path, export_path: Path, packet_path: P
         },
         "human_labels": {
             "label_class": "proxy_human",
+            "rule_scope": SCOPE_VERSION,
             "export_schema": export.get("export_schema"),
             **provenance,
             "bindings": [{k: b[k] for k in ("item", "annotation_record_id", "reviewer_id",
                                             "verdict", "referenced_flight", "question_sha256",
-                                            "rule", "turn", "span_id")} for b in bound],
+                                            "rule", "covers_total", "turn", "span_id")}
+                         for b in bound],
         },
         "effects": effects,
         "rows": len(rows),

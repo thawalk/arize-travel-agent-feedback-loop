@@ -1,9 +1,11 @@
 """Capture/grade separation, accounting and the mocked AX eval path. Offline: stub provider,
 stub extractor, fake AX client and fake `ax` runner. Nothing here reads Keychain items."""
 
+import dataclasses
 import hashlib
 import json
 import math
+import shutil
 from types import SimpleNamespace
 
 import httpx
@@ -441,6 +443,38 @@ def test_grade_ax_rows_use_the_producer_repeat_1(out):
     args = SimpleNamespace(case="G16", trace_id=["b" * 32], run_label="ax", extractor="stub")
     assert cli.grade_ax(args, extract=cli.stub_extract, run=fake_ax) == 0
     assert [(r["repeat"], r["turn_index"]) for r in rows(out / "ax" / "grades.jsonl")] == [(1, 0)]
+
+
+def test_cached_replay_regrades_saved_extractions_with_zero_calls(out, monkeypatch):
+    capture()
+    as_opus = lambda reply, users: dataclasses.replace(  # noqa: E731
+        cli.stub_extract(reply, users), model=grounding.EXTRACTOR["model"]
+    )
+    cli.grade(SimpleNamespace(from_run="cap", run_label="src", extractor="opus"), extract=as_opus)
+    no_agent_calls(monkeypatch)
+    sealed = tree_sha(out / "src")
+
+    def replay(label, source="src"):
+        return cli.grade(SimpleNamespace(from_run="cap", run_label=label, extractor="opus",
+                                         extractions_from=source))  # fmt: skip
+
+    assert replay("re") == 0 and tree_sha(out / "src") == sealed
+    src, got = rows(out / "src" / "grades.jsonl"), rows(out / "re" / "grades.jsonl")
+    assert [(r["label"], r["findings"]) for r in got] == [(r["label"], r["findings"]) for r in src]
+    assert all(r["extraction"]["usage"] is None for r in got)  # old spend is not new spend
+    manifest = json.loads((out / "re" / "grade.json").read_text())
+    provenance = manifest["source"]["extractions"]
+    assert manifest["extractor"] == "cached" and provenance["operator_provider_calls"] == 0
+
+    shutil.copytree(out / "src", out / "short")
+    (out / "short" / "grades.jsonl").write_text("".join(
+        json.dumps(r) + "\n" for r in src[:-1]))  # fmt: skip
+    with pytest.raises(SystemExit, match="exactly the capture turns"):
+        replay("bad1", "short")
+    monkeypatch.setattr(grounding, "EXTRACTOR_PROMPT", grounding.EXTRACTOR_PROMPT + " ")
+    with pytest.raises(SystemExit, match="prompt_sha256"):
+        replay("bad2")
+    assert not (out / "bad1").exists() and not (out / "bad2").exists()
 
 
 def test_grade_row_keeps_typed_metadata_and_still_redacts_free_text():

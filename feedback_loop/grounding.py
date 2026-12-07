@@ -463,28 +463,40 @@ def _reference_errors(c: dict) -> list[str]:
     return []
 
 
+_PRICE_ERRORS = (
+    "price_not_in_quote",
+    "price_ambiguous",
+    "currency_unanchored",
+    "approximate_unanchored",
+    "basis_contradicts_quote",
+)
+
+
 def _anchor_price(p: dict, reply: str, reply_money: list[Money]):
     """The grammar match an extracted price refers to, or an error code. Amount, currency
-    class and hedge are taken from the reply, and the extractor's values must agree."""
-    spans = _spans(reply, p["quote"])
-    hits = {
-        m
-        for m in reply_money
-        if _inside((m.start, m.end), spans) and m.amount == Decimal(str(p["amount"]))
-    }
-    if not hits:
-        return None, "price_not_in_quote"
-    kinds = {(m.currency, m.hedged) for m in hits}
-    if len(kinds) > 1:
-        return None, "price_ambiguous"
-    currency, hedged = kinds.pop()
-    if (currency == "USD") != (p["currency"].upper() == "USD"):
-        return None, "currency_unanchored"
-    if hedged != p["approximate"]:
-        return None, "approximate_unanchored"
-    if p.get("basis") not in (None, "per_night") and any(m.per_night_marker for m in hits):
-        return None, "basis_contradicts_quote"
-    return (Decimal(str(p["amount"])), currency), None
+    class and hedge are taken from the reply, and the extractor's values must agree.
+    A quote can occur more than once in the reply. Each occurrence is checked on its own
+    and the first compatible one anchors the price, so an unrelated duplicate elsewhere
+    (a "$189" fare next to a "$189/night" rate) neither supports nor contradicts it.
+    When no occurrence is compatible, the error of the one that got furthest is returned."""
+    amount = Decimal(str(p["amount"]))
+    errors = []
+    for span in _spans(reply, p["quote"]):
+        hits = [m for m in reply_money if _inside((m.start, m.end), [span]) and m.amount == amount]
+        kinds = {(m.currency, m.hedged) for m in hits}
+        if not hits:
+            errors.append("price_not_in_quote")
+        elif len(kinds) > 1:
+            errors.append("price_ambiguous")
+        elif (next(iter(kinds))[0] == "USD") != (p["currency"].upper() == "USD"):
+            errors.append("currency_unanchored")
+        elif next(iter(kinds))[1] != p["approximate"]:
+            errors.append("approximate_unanchored")
+        elif p.get("basis") not in (None, "per_night") and any(m.per_night_marker for m in hits):
+            errors.append("basis_contradicts_quote")
+        else:
+            return (amount, next(iter(kinds))[0]), None
+    return None, max(errors or ["price_not_in_quote"], key=_PRICE_ERRORS.index)
 
 
 def _city_order_ok(route: dict) -> bool:
