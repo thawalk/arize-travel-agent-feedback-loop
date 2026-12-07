@@ -165,40 +165,51 @@ def test_no_reply_without_durable_turn_and_slow_eval_never_blocks_email(loop, mo
         "'<I-0009.r1@feedback-loop.example.test>','s','b','pending',?,?)",
         (store.now(), store.now()),
     )
-    release, sent, stop = threading.Event(), [], threading.Event()
+    entered, release, sent, stop = threading.Event(), threading.Event(), [], threading.Event()
 
     def slow(reply, users):
+        entered.set()
         release.wait(10)
         return base.stub_extract(reply, users)
 
-    lanes = [
-        worker.run_lane(
-            lambda: store.connect(db),
-            lambda c: worker.eval_step(c, slow, base.observation_from_record, EMAIL),
-            stop,
-            0.02,
-        ),  # fmt: skip
-        worker.run_lane(
-            lambda: store.connect(db),
-            lambda c: worker.deliver_step(
-                c,
-                lambda s, b, *, message_id: (
-                    sent.append(message_id) or notify.SendResult("accepted", 250, message_id)
+    # Overlap proof: establish the precondition (extractor entered and blocked) BEFORE starting
+    # the operation under observation (SMTP), not merely wait for it after the send succeeded.
+    lanes = []
+    try:
+        lanes.append(
+            worker.run_lane(
+                lambda: store.connect(db),
+                lambda c: worker.eval_step(c, slow, base.observation_from_record, EMAIL),
+                stop,
+                0.02,
+            )
+        )
+        assert entered.wait(5), "slow extractor never started"
+        lanes.append(
+            worker.run_lane(
+                lambda: store.connect(db),
+                lambda c: worker.deliver_step(
+                    c,
+                    lambda s, b, *, message_id: (
+                        sent.append(message_id) or notify.SendResult("accepted", 250, message_id)
+                    ),
                 ),
-            ),
-            stop,
-            0.02,
-        ),  # fmt: skip
-    ]
-    deadline = time.monotonic() + 5
-    while not sent and time.monotonic() < deadline:
-        time.sleep(0.02)
-    eval_status = _one(conn, "SELECT status FROM jobs WHERE kind='critical_eval'")
-    release.set()
-    stop.set()
-    for lane in lanes:
-        lane.join(5)
-    assert sent == ["<I-0009.r1@feedback-loop.example.test>"]
+                stop,
+                0.02,
+            )
+        )
+        deadline = time.monotonic() + 5
+        while not sent and time.monotonic() < deadline:
+            time.sleep(0.02)
+        eval_status = _one(conn, "SELECT status FROM jobs WHERE kind='critical_eval'")
+        sent_while_blocked = list(sent)
+    finally:
+        release.set()
+        stop.set()
+        for lane in lanes:
+            lane.join(5)
+    assert not any(lane.is_alive() for lane in lanes)
+    assert sent_while_blocked == ["<I-0009.r1@feedback-loop.example.test>"]
     assert eval_status == "running"  # the email went out while the extraction was still blocked
 
 
