@@ -18,8 +18,9 @@ NAMES = ["search_flights", "search_hotels", "get_weather", "create_itinerary"]
 TOOL_TIMEOUT_S = 10
 
 
-class _Timeout(Exception):
-    pass
+class _Timeout(BaseException):
+    """BaseException so agent/tools.py's `except Exception` cannot swallow the alarm.
+    Candidate code can still catch it. The host deadline in sandbox.py is the hard bound."""
 
 
 def _alarm(signum, frame):

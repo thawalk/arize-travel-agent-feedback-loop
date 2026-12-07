@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import anthropic
@@ -348,11 +349,19 @@ def test_container_denies_env_network_writes_and_protected_mounts(tmp_path, monk
 def test_hung_tool_times_out_and_owned_container_is_gone(tmp_path):
     hang = BASE_TOOLS + "\n\ndef _hang(**kw):\n    while True:\n        pass\n\n"
     hang += 'TOOL_FUNCTIONS["search_flights"] = _hang\n'
-    s = ToolSandbox(ROOT, _candidate(tmp_path, hang), call_timeout_s=20)
-    result = s.run_tool("search_flights", {"origin": "a", "destination": "b", "date": "c"})
-    names = list(s.containers)
-    s.close()
+    # Host deadline well past the in-container alarm (10s) plus slow Docker startup, so a
+    # pass proves tool_server's own timeout answered, not the host kill (same error shape).
+    host_deadline = 60
+    s = ToolSandbox(ROOT, _candidate(tmp_path, hang), call_timeout_s=host_deadline)
+    start = time.monotonic()
+    try:
+        result = s.run_tool("search_flights", {"origin": "a", "destination": "b", "date": "c"})
+    finally:
+        elapsed = time.monotonic() - start
+        names = list(s.containers)
+        s.close()
     assert result == {"error": "tool_timeout"}
+    assert elapsed < host_deadline, elapsed
     for name in names:
         out = subprocess.run(
             ["docker", "ps", "-aq", "--filter", f"name=^{name}$"], capture_output=True, text=True
