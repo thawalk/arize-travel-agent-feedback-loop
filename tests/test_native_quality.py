@@ -160,7 +160,7 @@ def test_live_read_missing_or_mismatched_identity_stays_pending(tmp_path):
                       run=_ax([REC["source_span"]]))  # fmt: skip
     assert out["written"] == 0 and {r["status"] for r in out["results"]} == {"pending"}
     assert [s["reason"] for s in out["skipped"]] == ["root_span_id_missing", "turn_missing"]
-    assert [r["status"] for r in out["reads"][tid]] == ["ok", *["empty_or_unparsed"] * 2]
+    assert [r["status"] for r in out["reads"][tid]] == ["ok", "empty_or_unparsed"]  # one span read
     tool = next(r for r in out["results"] if r["family"] == "tool_correctness")
     assert tool["reason"] == "native_missing"
     assert conn.execute("SELECT count(*) FROM evaluations").fetchone()[0] == 0
@@ -370,3 +370,80 @@ def test_v2_contract_is_current_alone_and_ticks_progress_fairly(tmp_path, monkey
     ):
         with pytest.raises(nq.ConfigError):
             nq.load_config(json.dumps(REAL_CONFIG | bad))
+
+
+def _export_ax(trace_rows):
+    """Fake `ax` with the real `--limit` cap: one completed run, Eval Traces served by
+    `--filter` on run or source span, source-span reads empty."""
+    from types import SimpleNamespace
+
+    def run(cmd, **_):
+        if cmd[1:3] == ["tasks", "get"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"is_continuous": False}))
+        if cmd[1:3] == ["tasks", "list-runs"]:
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"task_runs": [
+                {"id": HELP_RUN, "status": "COMPLETED"}]}))  # fmt: skip
+        if "--filter" not in cmd:
+            return SimpleNamespace(returncode=0, stdout="No spans found")
+        key, value = cmd[cmd.index("--filter") + 1].split(" = ")
+        field = {"attributes.metadata.parent_task_run_id": "metadata.parent_task_run_id",
+                 "attributes.metadata.span_id": "metadata.span_id"}[key]  # fmt: skip
+        rows = [r for r in trace_rows if f"'{r['attributes'][field]}'" == value]
+        limit = int(cmd[cmd.index("--limit") + 1]) if "--limit" in cmd else 100
+        return SimpleNamespace(returncode=0, stdout=json.dumps(rows[:limit]) or "[]")
+
+    return run
+
+
+def test_completed_run_with_more_than_one_page_of_results_never_starves(tmp_path, monkeypatch):
+    """Review #3: the 51st result of a completed run is read on a later tick, once."""
+    monkeypatch.setattr(nq, "ACTIVE", "v2")
+    conn = store.connect(tmp_path / "page.sqlite3")
+    rows, tids = [], []
+    for i in range(1, 52):
+        tids.append(f"88888888-8888-4888-8888-{i:012d}")
+        _store_turn(conn, tids[-1], {"root_span_id": f"{i:016x}", "traffic_class": "live"})
+        row = _relabel(REC["eval_trace"], "pass")
+        row["attributes"] |= {"metadata.eval_name": "helpfulness_ctx_v2_dev",
+                              "metadata.span_id": f"{i:016x}",
+                              "metadata.evaluator_version_id": nq.V2["helpfulness"][
+                                  "evaluator_version_id"]}  # fmt: skip
+        rows.append(row)
+    config = nq.load_config(json.dumps(REAL_CONFIG))
+    cursor, run = None, _export_ax(rows)
+    for _ in range(3):  # the last tick re-reads nothing new: idempotent
+        out = nq.tick(conn, config, run=run, cursor=cursor)
+        cursor = out["cursor"]
+        other = [r for r in out["results"] if r["family"] != "helpfulness"]
+        assert other and {r["status"] for r in other} == {"pending"}  # no row, never PASS
+    got = conn.execute("SELECT turn_id, family, label FROM evaluations").fetchall()
+    assert sorted(tuple(r) for r in got) == [(t, "helpfulness", "PASS") for t in tids]
+
+
+def test_capped_eval_traces_read_is_pending_but_a_complete_format_still_counts(tmp_path):
+    """Edge of #3: a span whose Eval Traces read fills the limit (50 older PASS, the newer
+    FAIL cut off) yields no result from that read. The complete source-span read still does."""
+    conn = store.connect(tmp_path / "cap.sqlite3")
+    tid = "99999999-9999-4999-8999-999999999999"
+    _store_turn(conn, tid, {"root_span_id": G10, "traffic_class": "generator_baseline"})
+    rows = []
+    for i in range(51):  # the FAIL is the newest and the 51st, beyond the limit
+        row = _relabel(REC["eval_trace"], "fail" if i == 50 else "pass",
+                       start_time=f"2026-12-07T02:{i:02d}:00.000000Z")  # fmt: skip
+        row["attributes"]["metadata.span_id"] = G10
+        rows.append(row)
+
+    def run(cmd, **_):
+        from types import SimpleNamespace
+
+        got = [REC["source_span"]] if "--span-id" in cmd else rows
+        limit = int(cmd[cmd.index("--limit") + 1])
+        return SimpleNamespace(returncode=0, stdout=json.dumps(got[:limit]))
+
+    out = nq.run_live(conn, [tid], {"helpfulness": HELP_RUN, "tool_correctness": TOOL_RUN},
+                      run=run)  # fmt: skip
+    assert [r["status"] for r in out["reads"][tid]] == ["ok", "limit_reached"]
+    status = {r["family"]: r["status"] for r in out["results"]}
+    assert (status["helpfulness"], status["tool_correctness"]) == ("pending", "ready")
+    families = conn.execute("SELECT DISTINCT family FROM evaluations").fetchall()
+    assert [r[0] for r in families] == ["tool_correctness"]

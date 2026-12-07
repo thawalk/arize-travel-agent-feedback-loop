@@ -381,6 +381,8 @@ class RepairSession:
                             "content": json.dumps(result, ensure_ascii=False),
                         }
                     )
+                    if self.proposal:  # set only by a successful submit: the patch is frozen
+                        break
                 messages.append({"role": "user", "content": results})
                 event(
                     "history",

@@ -308,7 +308,9 @@ def load_frozen_grader(path: Path | None) -> tuple[dict | None, list[str]]:
     if body is None:
         return None, ["frozen_grader_seal_invalid"]
     need = ("grader_version", "rubric_sha256", "provider", "agent_model", "accepted_by")
-    if any(not body.get(k) for k in need):
+    bound = body.get("base_grades")
+    if any(not body.get(k) for k in need) or not isinstance(bound, dict) or any(
+            not bound.get(k) for k in BASE_GRADE_BINDING):  # fmt: skip
         return None, ["frozen_grader_incomplete"]
     if body["rubric_sha256"] != grounding.contract()["contract_sha256"]:
         return None, ["rubric_drift"]
@@ -316,6 +318,10 @@ def load_frozen_grader(path: Path | None) -> tuple[dict | None, list[str]]:
 
 
 BASE_GRADE_SCHEMA = "grade.v2"  # core's records.py rows; grade.v1 has no coverage field
+# The frozen grader names its one baseline: the sealed manifest and the exact grades.jsonl
+# bytes. Rows are never trusted on their own say-so, and nothing is compared until all match.
+BASE_GRADE_BINDING = ("grade_sha256", "source_commit", "grades_jsonl_sha256")
+BASE_GRADE_FILES = ("grade.json", "grades.jsonl")
 
 
 def _coverage(verdict) -> bool:
@@ -371,15 +377,21 @@ def conversations(rows: list[dict], inv: dict) -> dict:
 
 def load_base_grades(grade_dir: Path | None, frozen: dict | None, inv: dict):
     """Immutable base grades from a sealed `v1_baseline.py grade` directory."""
-    if grade_dir is None or not (grade_dir / "grade.json").exists():
+    if grade_dir is None or not all((grade_dir / f).is_file() for f in BASE_GRADE_FILES):
         return None, ["base_grades_missing"]
-    manifest = unsealed(json.loads((grade_dir / "grade.json").read_text()), "grade_sha256",
-                        "grade")  # fmt: skip
+    saved = json.loads((grade_dir / "grade.json").read_text())
+    manifest = unsealed(saved, "grade_sha256", "grade")
     if manifest is None:
         return None, ["base_grades_seal_invalid"]
-    if frozen and manifest["judge"]["contract_sha256"] != frozen["rubric_sha256"]:
+    raw = (grade_dir / "grades.jsonl").read_bytes()
+    actual = {"grade_sha256": saved["grade_sha256"], "source_commit": manifest.get("source_commit"),
+              "grades_jsonl_sha256": sha256(raw)}  # fmt: skip
+    bound = (frozen or {}).get("base_grades") or {}
+    if any(not bound.get(k) or bound[k] != actual[k] for k in BASE_GRADE_BINDING):
+        return None, ["base_grades_not_frozen_baseline"]
+    if manifest["judge"]["contract_sha256"] != frozen["rubric_sha256"]:
         return None, ["base_grades_rubric_mismatch"]
-    rows = [json.loads(x) for x in (grade_dir / "grades.jsonl").read_text().splitlines() if x]
+    rows = [json.loads(x) for x in raw.decode().splitlines() if x]
     if any(r.get("judge_sha256") != manifest["judge"]["contract_sha256"] for r in rows):
         return None, ["base_grades_rubric_mismatch"]
     if manifest.get("schema") != BASE_GRADE_SCHEMA:

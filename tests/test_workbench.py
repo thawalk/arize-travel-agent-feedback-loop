@@ -153,3 +153,45 @@ def test_security_is_listed_missing_only_without_its_rows(db, with_security):
     coverage = json.dumps(state)
     planned = state["coverage"]["planned_without_evaluator"]
     assert ("Security" in planned) is not with_security, coverage
+
+
+@pytest.mark.parametrize("tie", [False, True])
+def test_each_evaluation_revision_keeps_its_own_findings(db, tie):
+    """Review #2: an older FAIL and a newer PASS of the same turn and family each show their
+    own findings, and the incident opened by the FAIL keeps the FAIL's evidence. A second
+    revision at the occurrence's exact time makes its evidence unavailable, never a pick."""
+    old = [
+        {
+            "rule": "unavailable_offered",
+            "outcome": "FAIL",
+            "entity": "A",
+            "detail": "old reason",
+            "source": "tool",
+        }
+    ]
+    new = [{"rule": "unavailable_offered", "outcome": "PASS", "entity": "A",
+            "detail": "new reason", "source": "tool"}]  # fmt: skip
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE evaluations SET findings=?, created_at='2026-01-01T00:00:00.000'",
+                 (json.dumps(old),))  # fmt: skip
+    conn.execute("UPDATE occurrences SET created_at='2026-01-01T00:00:00.001'")
+    conn.execute("INSERT INTO evaluations VALUES ('e2',?,'ev1','price_availability','v2',"
+                 "'PASS',1,?,'{}','j2','2026-01-02T00:00:00.000','c','s',1)",
+                 (TURN, json.dumps(new)))  # fmt: skip
+    if tie:  # a PASS revision at the same millisecond as the FAIL and its occurrence
+        conn.execute("UPDATE occurrences SET created_at='2026-01-01T00:00:00.000'")
+        conn.execute("INSERT INTO evaluations VALUES ('e3',?,'ev1','price_availability','v3',"
+                     "'PASS',1,?,'{}','j3','2026-01-01T00:00:00.000','c','s',1)",
+                     (TURN, json.dumps(new)))  # fmt: skip
+    conn.commit()
+    conn.close()
+    state = client(db, source="control").get("/ops/state").json()
+    shown = {(e["label"], e["evaluator_version"]): [f["detail"] for f in e["findings"]]
+             for e in state["evaluations"]}  # fmt: skip
+    assert shown == {("FAIL", "v1"): ["old reason"], ("PASS", "v2"): ["new reason"]} | (
+        {("PASS", "v3"): ["new reason"]} if tie else {}
+    )
+    evidence = state["incidents"][0]["occurrences"][0]["evidence"]
+    assert (None if evidence is None else [(f["outcome"], f["detail"]) for f in evidence]) == (
+        None if tie else [("FAIL", "old reason")]
+    )

@@ -236,22 +236,31 @@ def base_rows(rubric, overrides=None):
     ]  # fmt: skip
 
 
+def freeze(frozen):
+    """CONTROL staff freeze: seal a grader bound to the base_grades files as they are now."""
+    grader, grades = frozen
+    manifest = json.loads((grades / "grade.json").read_text())
+    grader.write_text(json.dumps(cg.seal({
+        "kind": "frozen_grader", "grader_version": "CONTROL",
+        "rubric_sha256": grounding.contract()["contract_sha256"],
+        "provider": "anthropic", "agent_model": "claude-haiku-4-5", "accepted_by": "CONTROL",
+        "base_grades": {"grade_sha256": manifest["grade_sha256"], "source_commit": "CONTROL",
+                        "grades_jsonl_sha256": cg.sha256((grades / "grades.jsonl").read_bytes())},
+    }, "frozen_sha256")))  # fmt: skip
+
+
 @pytest.fixture
 def frozen(tmp_path):
     rubric = grounding.contract()["contract_sha256"]
-    grader = tmp_path / "grader.json"
-    grader.write_text(json.dumps(cg.seal({
-        "kind": "frozen_grader", "grader_version": "CONTROL", "rubric_sha256": rubric,
-        "provider": "anthropic", "agent_model": "claude-haiku-4-5", "accepted_by": "CONTROL",
-    }, "frozen_sha256")))  # fmt: skip
     grades = tmp_path / "base_grades"
     grades.mkdir()
     (grades / "grade.json").write_text(json.dumps(cg.seal(
-        {"kind": "grade", "schema": "grade.v2", "judge": {"contract_sha256": rubric}},
-        "grade_sha256")))  # fmt: skip
+        {"kind": "grade", "schema": "grade.v2", "judge": {"contract_sha256": rubric},
+         "source_commit": "CONTROL"}, "grade_sha256")))  # fmt: skip
     rows = base_rows(rubric)
     (grades / "grades.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
-    return grader, grades
+    freeze((tmp_path / "grader.json", grades))
+    return tmp_path / "grader.json", grades
 
 
 def run(frozen, monkeypatch, labels, patch=GOOD_PATCH, sandbox=None):
@@ -458,8 +467,10 @@ def test_coverage_comes_from_core_records_or_fails_closed():
         assert (cg._coverage(nested), cg._coverage(clean)) == (False, True)
 
 
-def write_base(frozen, rows):
+def write_base(frozen, rows, refreeze=True):
     (frozen[1] / "grades.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
+    if refreeze:
+        freeze(frozen)
 
 
 def test_control_base_fail_with_nested_unknown_finding_blocks_although_candidate_passes(
@@ -505,9 +516,32 @@ def test_legacy_base_grades_without_coverage_field_are_refused(frozen):
     grader, _ = cg.load_frozen_grader(frozen[0])
     assert cg.load_base_grades(frozen[1], grader, INV) == (
         None, ["base_grades_coverage_field_missing"])  # fmt: skip
-    rubric_only = {"kind": "grade", "judge": {"contract_sha256": rubric}}  # grade.v1 shape
+    rubric_only = {"kind": "grade", "judge": {"contract_sha256": rubric},  # grade.v1 shape
+                   "source_commit": "CONTROL"}  # fmt: skip
     (frozen[1] / "grade.json").write_text(json.dumps(cg.seal(rubric_only, "grade_sha256")))
+    freeze(frozen)
+    grader, _ = cg.load_frozen_grader(frozen[0])
     assert cg.load_base_grades(frozen[1], grader, INV)[1] == ["base_grades_schema_legacy"]
+
+
+def test_base_grades_must_be_the_frozen_baseline(frozen):
+    """Rows edited without a staff re-freeze, or another baseline with the same rubric,
+    block before any comparison. The real frozen baseline loads complete."""
+    rubric = grounding.contract()["contract_sha256"]
+    grader, _ = cg.load_frozen_grader(frozen[0])
+    write_base(frozen, base_rows(rubric, {("G16", 1, 0): {"label": "PASS"}}), refreeze=False)
+    assert cg.load_base_grades(frozen[1], grader, INV)[1] == ["base_grades_not_frozen_baseline"]
+    write_base(frozen, base_rows(rubric), refreeze=False)  # rows back as frozen
+    (frozen[1] / "grade.json").write_text(json.dumps(cg.seal(  # another sealed baseline
+        {"kind": "grade", "schema": "grade.v2", "judge": {"contract_sha256": rubric},
+         "source_commit": "OTHER"}, "grade_sha256")))  # fmt: skip
+    assert cg.load_base_grades(frozen[1], grader, INV)[1] == ["base_grades_not_frozen_baseline"]
+    real = cg.ROOT / "evals" / "frozen"
+    grader, why = cg.load_frozen_grader(real / "grader.json")
+    base, why2 = cg.load_base_grades(real / "base_grades", grader, cg.inventory())
+    labels = [r["label"] for c in base.values() for r in c.values()]
+    assert (why, why2, len(base), len(labels)) == ([], [], 13, 39)
+    assert all(x in ("PASS", "FAIL") for x in labels)
 
 
 @pytest.mark.parametrize(

@@ -124,32 +124,50 @@ def _read(conn, table: str, unavailable: list, order: str | None = None) -> list
     return rows
 
 
-def _findings(conn, unavailable) -> dict[tuple, list] | None:
-    """Field-level evidence per (turn, family), restricted to FINDING_FIELDS."""
+def _findings(conn, unavailable) -> dict[tuple, dict] | None:
+    """Field-level evidence per evaluation row, keyed by its unique (turn, family, evaluator
+    version), so each revision keeps its own findings. Restricted to FINDING_FIELDS."""
     have = {r["name"] for r in conn.execute("PRAGMA table_info(evaluations)")}
     if "findings" not in have:
         unavailable.append("evaluations.findings")
         return None
     out = {}
-    for r in conn.execute("SELECT turn_id, family, findings FROM evaluations"):
+    for r in conn.execute(
+        "SELECT turn_id, family, evaluator_version, created_at, findings FROM evaluations"
+    ):
         try:
             items = json.loads(r["findings"])
         except (TypeError, ValueError):
             items = None
-        if not isinstance(items, list):
-            out[(r["turn_id"], r["family"])] = None  # unreadable, shown as unavailable
-            continue
-        out[(r["turn_id"], r["family"])] = [
-            {k: (_scalar_detail if k == "detail" else _text)(f.get(k)) for k in FINDING_FIELDS}
-            for f in items
-            if isinstance(f, dict)
-        ]
+        out[(r["turn_id"], r["family"], r["evaluator_version"])] = {
+            "created_at": r["created_at"],
+            "items": None if not isinstance(items, list) else [  # None: shown as unavailable
+                {k: (_scalar_detail if k == "detail" else _text)(f.get(k)) for k in FINDING_FIELDS}
+                for f in items
+                if isinstance(f, dict)
+            ],
+        }  # fmt: skip
     return out
 
 
-def _evidence(findings, turn_id, incident) -> list | None:
-    """The turn's findings for this incident's rule, from whichever family raised it."""
-    rows = [v for (t, _), v in findings.items() if t == turn_id]
+def _evidence(findings, occurrence, incident) -> list | None:
+    """The findings for this incident's rule from the revisions in effect when the occurrence
+    was written: per family, the latest row of the turn created at or before it. An occurrence
+    is written in the same transaction as the row that opened it, so a later revision of the
+    same turn and family never replaces the original evidence. A tie at that time is
+    unavailable, never a pick by row order."""
+    at, latest = occurrence.get("created_at"), {}
+    if at is None:  # cannot tell which revision opened it: unavailable, never the newest
+        return None
+    for (t, family, _), v in findings.items():
+        if t == occurrence["turn_id"] and v["created_at"] <= at:
+            latest.setdefault(family, []).append(v)
+    rows = []
+    for revs in latest.values():
+        top = [v for v in revs if v["created_at"] == max(r["created_at"] for r in revs)]
+        if len(top) > 1:  # revisions at the same time: cannot tell which opened it
+            return None
+        rows.append(top[0]["items"])
     if any(v is None for v in rows):
         return None
     return [f for v in rows for f in v if f["rule"] == incident.get("rule")]
@@ -244,11 +262,13 @@ def snapshot(db_path: Path, source: str) -> dict:
     turn_by_id = {t["turn_id"]: t for t in turns or []}
     for e in evaluations or []:
         e["turn"] = turn_by_id.get(e["turn_id"])
-        e["findings"] = None if findings is None else findings.get((e["turn_id"], e["family"]))
+        key = (e["turn_id"], e["family"], e.get("evaluator_version"))
+        row = None if findings is None else findings.get(key)
+        e["findings"] = None if row is None else row["items"]
     for i in incidents or []:
         i["occurrences"] = None if occurrences is None else [
             {**o, "turn": turn_by_id.get(o["turn_id"]),
-             "evidence": None if findings is None else _evidence(findings, o["turn_id"], i)}
+             "evidence": None if findings is None else _evidence(findings, o, i)}
             for o in occurrences if o["incident_id"] == i["incident_id"]]  # fmt: skip
         i["repair_attempts"] = None if attempts is None else [
             a for a in attempts if a["incident_id"] == i["incident_id"]]  # fmt: skip

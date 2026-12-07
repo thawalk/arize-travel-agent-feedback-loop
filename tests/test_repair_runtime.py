@@ -150,6 +150,35 @@ def test_read_and_write_refusals(tmp_path):
     }
 
 
+@pytest.mark.parametrize("first_summary", ["CONTROL fix", ""])
+def test_successful_submit_ends_the_batch_and_freezes_the_patch(tmp_path, first_summary):
+    """A valid submit stops the tool batch, so the later write never runs and the patch is
+    the candidate's bytes. An invalid submit freezes nothing and the attempt continues."""
+
+    def call(i, name, **args):
+        return {"type": "tool_use", "id": f"toolu_{i}", "name": name, "input": args}
+
+    write = {"path": "agent/tools.py"}
+    script = [([call(1, "write_file", **write, content=FIXED_TOOLS),
+                call(2, "submit", summary=first_summary),
+                call(3, "write_file", **write, content="CONTROL tampered")], "tool_use"),
+              ([call(4, "submit", summary="CONTROL fix")], "tool_use")]  # fmt: skip
+    s = _session(tmp_path)
+    result = s.run(_stub_client(script))
+    started = [e["tool"] for e in result["progress"] if e["event"] == "tool_call_started"]
+    patch = Path(result["proposal"]["patch_path"]).read_text()
+    assert result["outcome"] == "submitted"
+    if first_summary:
+        assert started == ["write_file", "submit"]
+        assert (s.candidate / "agent" / "tools.py").read_text() == FIXED_TOOLS
+    else:
+        assert started == ["write_file", "submit", "write_file", "submit"]
+    assert ("CONTROL tampered" in patch) is not bool(first_summary)
+    tools = (s.candidate / "agent" / "tools.py").read_text()
+    assert result["proposal"]["patch_sha256"] == hashlib.sha256(patch.encode()).hexdigest()
+    assert all(line[1:] in tools for line in patch.splitlines()[3:] if line[:1] == "+")
+
+
 def test_child_environment_is_built_from_nothing(tmp_path):
     ctx = tmp_path / "ctx.json"
     ctx.write_text(json.dumps(repair.control_context()))

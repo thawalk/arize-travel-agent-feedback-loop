@@ -61,8 +61,9 @@ neither, and a replay or a later FAIL revision of the same turn adds no occurren
 
 Discovery (`tick`): a typed `native_live_tasks.v1` config (`load_config`) names one pinned
 native task per family. One bounded tick lists each task's runs with the public CLI, reads
-Eval Traces once per completed run and each due stored turn's source span once, and persists
-what is there. Nothing is triggered, resampled or polled. A config entry must equal the
+each due stored turn's source span once in both formats (Eval Traces filtered by that exact
+span, so no run's result count can hide a turn), and persists what is there. Nothing is
+triggered, resampled or polled. A config entry must equal the
 pinned code spec (eval name, evaluator version, label map), so a v2 evaluator is a code
 change with its own contract, never a silent relabel of history.
 """
@@ -706,19 +707,29 @@ def stored_turns(conn, turn_ids) -> tuple[list[dict], list[dict]]:
 RUN_ID = re.compile(r"[A-Za-z0-9+/=]{8,128}")
 
 
+EXPORT_LIMIT = 50  # rows per read. A full read is `limit_reached` and yields no results.
+
+
 def fetch(span_id: str, runs: dict, run=subprocess.run) -> tuple[list[dict], list[dict]]:
     """One read of BOTH native formats for one root span: the source span's evaluations[]
-    by exact span ID, and Eval Traces by each exact parent run ID. No retry, no polling.
-    Returns (rows, reads), where reads hold only the format, row count and a fixed status."""
+    by exact span ID, and, when any run is pinned, Eval Traces filtered by the same exact
+    source span. Filtering by the span, not by run, keeps the read to this turn's results,
+    so a run with more results than one read returns can never hide this one. Which run
+    counts is checked on the parsed records. No retry, no polling. Returns (rows, reads),
+    where reads hold only the format, row count and a fixed status."""
     cmds = [("source_span_evaluations", [SOURCE_PROJECT_ID, "--span-id", span_id])]
-    cmds += [("eval_traces", [EVAL_TRACES_PROJECT_ID, "--filter",
-              f"attributes.metadata.parent_task_run_id = '{r}'", "--limit", "50"])
-             for r in sorted(set(runs.values())) if RUN_ID.fullmatch(r)]  # fmt: skip
+    if re.fullmatch(r"[0-9a-f]{16}", span_id) and any(
+        isinstance(r, str) and RUN_ID.fullmatch(r) for r in runs.values()
+    ):
+        cmds.append(("eval_traces", [EVAL_TRACES_PROJECT_ID, "--filter",
+                                     f"attributes.metadata.span_id = '{span_id}'"]))  # fmt: skip
     rows, reads = [], []
     for fmt, args in cmds:
-        got, status = _ax(["spans", "export", *args, "--stdout", "--days", "7"], run)
+        got, status = _ax(["spans", "export", *args, "--limit", str(EXPORT_LIMIT),
+                           "--stdout", "--days", "7"], run)  # fmt: skip
         got = [r for r in got if isinstance(r, dict)] if isinstance(got, list) else []
-        rows += got
+        status = "limit_reached" if len(got) >= EXPORT_LIMIT else status
+        rows += [] if status == "limit_reached" else got  # a capped read may hide a newer FAIL
         reads.append({"format": fmt, "status": status, "rows": len(got)})
     return rows, reads
 
@@ -842,7 +853,7 @@ def due_turns(conn, config: dict, after=None, lookback_days: float = 2.0):
 
 
 def tick(conn, config: dict, run=subprocess.run, cursor=None) -> dict:
-    """One bounded discovery tick: task runs -> Eval Traces per run -> source span per turn.
+    """One bounded discovery tick: task runs -> both formats per due turn's exact source span.
     A failed or empty read leaves results pending. It never counts as success. A task whose
     read-back continuous state disagrees with the config is not read (`continuous_mismatch`)."""
     task_runs, reads, version = {}, [], config["version"]
@@ -867,24 +878,14 @@ def tick(conn, config: dict, run=subprocess.run, cursor=None) -> dict:
         task_runs[family] = done  # fmt: skip
         reads.append({"read": "task_runs", "family": family, "status": status,
                       "completed_runs": len(done)})  # fmt: skip
-    trace_rows = []
-    for family, ids in task_runs.items():
-        for r in ids:
-            got, status = _ax(["spans", "export", EVAL_TRACES_PROJECT_ID, "--filter",
-                               f"attributes.metadata.parent_task_run_id = '{r}'",
-                               "--limit", "50", "--stdout", "--days", "7"], run)  # fmt: skip
-            got = [x for x in got if isinstance(x, dict)] if isinstance(got, list) else []
-            trace_rows += got
-            reads.append({"read": "eval_traces", "family": family, "status": status,
-                          "rows": len(got)})  # fmt: skip
-    traces = [c for row in trace_rows for c in parse(row)]
     due, cursor = due_turns(conn, config, cursor)
     turns, skipped = stored_turns(conn, due)
-    results = []
+    results, pinned = [], {r: r for ids in task_runs.values() for r in ids}
     for turn in turns:
-        rows, sread = fetch(turn["root_span_id"], {}, run)
-        reads += [{"read": "source_span", **x} for x in sread]
-        candidates = traces + [c for row in rows for c in parse(row)]
+        rows, sread = fetch(turn["root_span_id"], pinned, run)
+        reads += [{"read": "source_span" if x["format"] == "source_span_evaluations"
+                   else "eval_traces", **x} for x in sread]  # fmt: skip
+        candidates = [c for row in rows for c in parse(row)]
         for family, ids in task_runs.items():
             seen = [
                 r
