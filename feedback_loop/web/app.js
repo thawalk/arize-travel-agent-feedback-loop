@@ -3,9 +3,10 @@
 "use strict";
 
 const PROGRESS_EVENTS = ["received", "llm_call_started", "tool_call_started",
-  "tool_call_finished", "reply_ready"];
+  "tool_call_finished", "reply_ready", "failed", "unknown"];
 let state = null;
 let stream = null;
+let conversationId = null;
 
 function el(tag, attrs, ...kids) {
   const node = document.createElement(tag);
@@ -236,6 +237,8 @@ function render() {
   el("p", { class: "muted" }, "USD shows UNKNOWN unless every call in the component carries "
     + "an estimate. No verified price table is applied here."));
   renderProgressStatus();
+  document.getElementById("chat-form").hidden = !(state.progress && state.progress.available
+    && state.progress.label === "integrated");
 }
 
 function renderProgressStatus(extra) {
@@ -267,33 +270,104 @@ async function load() {
   render();
 }
 
-async function follow(event) {
-  event.preventDefault();
-  const id = document.getElementById("turn-id").value.trim();
+// Streams real wrapper events for one turn. `done` runs once the server ends the stream.
+function followStream(id, done) {
   const list = document.getElementById("progress-events");
   list.replaceChildren();
   if (stream) stream.close();
-  if (!state.progress || !state.progress.available) {
-    const res = await fetch(`progress/${encodeURIComponent(id)}`);
-    const body = await res.json().catch(() => ({}));
-    renderProgressStatus(`HTTP ${res.status}: ${body.detail || "no detail"}`);
-    return;
-  }
   stream = new EventSource(`progress/${encodeURIComponent(id)}`);
   for (const name of PROGRESS_EVENTS) {
     stream.addEventListener(name, (msg) => {
       const d = JSON.parse(msg.data);
-      list.append(el("li", {}, el("code", {}, d.at || "no timestamp"), " ",
-        el("strong", {}, name), d.tool ? ` ${d.tool}` : ""));
+      list.append(el("li", { class: `step ${name}` }, el("code", {}, d.at || "no timestamp"), " ",
+        el("strong", {}, name), d.tool ? ` ${d.tool}` : "", d.reason ? ` (${d.reason})` : ""));
     });
   }
-  stream.addEventListener("end", () => stream.close());
+  stream.addEventListener("end", () => { stream.close(); if (done) done(); });
   stream.onerror = () => {
     stream.close();
     if (!list.children.length) renderProgressStatus("The event stream failed or was refused.");
   };
 }
 
+async function follow(event) {
+  event.preventDefault();
+  const id = document.getElementById("turn-id").value.trim();
+  if (!state.progress || !state.progress.available) {
+    document.getElementById("progress-events").replaceChildren();
+    const res = await fetch(`progress/${encodeURIComponent(id)}`);
+    const body = await res.json().catch(() => ({}));
+    renderProgressStatus(`HTTP ${res.status}: ${body.detail || "no detail"}`);
+    return;
+  }
+  followStream(id);
+}
+
+async function sendTurn(event) {
+  event.preventDefault();
+  const reply = document.getElementById("chat-reply");
+  const links = document.getElementById("turn-links");
+  reply.hidden = true;
+  links.hidden = true;
+  const message = document.getElementById("chat-message").value;
+  const res = await fetch("../chat/async", { method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message, conversation_id: conversationId }) });
+  if (res.status !== 202) {
+    renderProgressStatus(`/chat/async answered HTTP ${res.status}. No turn was started.`);
+    return;
+  }
+  const { turn_id: id } = await res.json();
+  document.getElementById("turn-id").value = id;
+  followStream(id, () => showResult(id));
+}
+
+async function showResult(id) {
+  const reply = document.getElementById("chat-reply");
+  const res = await fetch(`../turns/${encodeURIComponent(id)}`, { cache: "no-store" });
+  const r = res.ok ? await res.json() : { status: "unknown", http_status: res.status };
+  reply.hidden = false;
+  if (r.status === "done") {
+    conversationId = r.conversation_id;
+    reply.replaceChildren(el("strong", {}, "Agent: "), r.reply);
+  } else {
+    reply.replaceChildren(el("span", { class: "na" },
+      `No reply: ${r.status}${r.http_status ? ` (HTTP ${r.http_status})` : ""}`));
+  }
+  await load();
+  renderTurnLinks(id);
+}
+
+// Links for one turn, read from /ops/state. Absent rows say so rather than guessing.
+function renderTurnLinks(id) {
+  const links = document.getElementById("turn-links");
+  const turn = (state.turns || []).find((t) => t.turn_id === id);
+  const evals = (state.evaluations || []).filter((e) => e.turn_id === id);
+  const incidents = (state.incidents || []).filter((i) =>
+    (i.occurrences || []).some((o) => o.turn_id === id));
+  const attempts = incidents.flatMap((i) => i.repair_attempts || []);
+  const prs = incidents.filter((i) => i.pr_url);
+  const none = (text) => el("span", { class: "muted" }, text);
+  links.replaceChildren(
+    el("dt", {}, "Stored turn"), el("dd", {}, state.turns === null || state.turns === undefined
+      ? na() : turn ? copyable(id) : none("not in the store")),
+    el("dt", {}, "Trace"), el("dd", {}, turn ? cell("turns", turn, "trace_id", copyable) : "—"),
+    el("dt", {}, "Evaluations"), el("dd", {}, evals.length
+      ? evals.map((e) => el("span", {}, `${e.family} `, pill(e.label), " "))
+      : none("none yet: the evaluation worker has not graded this turn")),
+    el("dt", {}, "Incidents"), el("dd", {}, incidents.length
+      ? incidents.map((i) => el("a", { href: "#incidents" }, i.incident_id, " "))
+      : none("none for this turn")),
+    el("dt", {}, "CI"), el("dd", {}, attempts.length
+      ? attempts.map((a) => el("span", {}, `${a.job_id}: `, pill(a.validation_state), " "))
+      : missing("ci_runs") ? na("unavailable: trusted CI is not integrated") : "—"),
+    el("dt", {}, "Draft PR"), el("dd", {}, prs.length
+      ? prs.map((i) => el("a", { href: i.pr_url, rel: "noopener noreferrer" }, i.pr_url))
+      : none("none")));
+  links.hidden = false;
+}
+
 document.getElementById("refresh").addEventListener("click", load);
 document.getElementById("progress-form").addEventListener("submit", follow);
+document.getElementById("chat-form").addEventListener("submit", sendTurn);
 load();

@@ -1,8 +1,10 @@
 """Critical alert slice entrypoints: /chat -> durable turn -> evaluation -> incident -> email.
 
   serve       --provider anthropic [--port 8765]   the unchanged /chat app, plus a durable
-                                                    sanitised turn, event and eval job
-                                                    committed before the reply is released
+              [--workbench development]             sanitised turn, event and eval job
+                                                    committed before the reply is released,
+                                                    /chat/async with in-memory progress
+                                                    events, and /ops/ when a label is given
   worker      --extractor opus|stub [--seconds N]  evaluation lane and SMTP lane
   probe-opus                                        ONE bounded Opus extractor control call
   export      --turn-id T                           persisted spans -> AX HTTP -> by-ID readback
@@ -109,6 +111,17 @@ def _client(timeout: float) -> anthropic.Anthropic:
     )
 
 
+def with_progress(traced, db, workbench_source=None):
+    """`/chat/async` and `/turns/*` in front of the traced app, plus `/ops/` with real
+    progress events when a workbench source label is given. One process only."""
+    from feedback_loop import progress, workbench
+
+    hub = progress.ProgressHub()
+    ops = workbench_source and workbench.make_router(db, source=workbench_source,
+                                                     progress=hub.events)  # fmt: skip
+    return progress.make_app(traced, hub, ops or None)
+
+
 def serve(args) -> int:
     import uvicorn
 
@@ -120,6 +133,7 @@ def serve(args) -> int:
     agent.loop.client = _client(base.AGENT_CALL_TIMEOUT_S)
     app = build_app(store.connect(args.db), provider_label=args.provider,
                     source_sha=agent_source_sha256())  # fmt: skip
+    app = with_progress(app, args.db, args.workbench)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
     return 0
 
@@ -347,6 +361,7 @@ def main(argv=None) -> int:
         p.add_argument("--db", type=base.Path, default=store.DB_PATH)
     sub.choices["serve"].add_argument("--provider", choices=["anthropic"], required=True)
     sub.choices["serve"].add_argument("--port", type=int, default=8765)
+    sub.choices["serve"].add_argument("--workbench", choices=["live", "control", "development"])
     sub.choices["worker"].add_argument("--extractor", choices=["opus", "stub"], required=True)
     sub.choices["worker"].add_argument("--seconds", type=float, default=0)
     sub.choices["export"].add_argument("--turn-id", required=True)
