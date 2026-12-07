@@ -121,6 +121,39 @@ def test_fresh_publish_pushes_then_correlates_a_204_dispatch_by_run_name(repo):
     assert dispatch[3]["candidate_sha"] == cand and dispatch[3]["base_sha"] == base
 
 
+class LaggingRunGitHub(FakeGitHub):
+    """The run exists but reads back as `status` until it appears in the list."""
+
+    def __init__(self, *args, status=404, **kw):
+        super().__init__(*args, **kw)
+        self.status = status
+
+    def get_run(self, run_id):
+        if self.status == 404:
+            raise publisher.RunNotVisible("run lookup HTTP 404")
+        raise RuntimeError(f"run lookup HTTP {self.status}")
+
+
+def test_200_ack_whose_run_reads_404_correlates_by_nonce_without_redispatch(repo):
+    root, base, cand = repo
+    gh = LaggingRunGitHub(base, ack=(200, {"workflow_run_id": 9}))
+    gh.runs = [gh.run(9, publisher.run_name("I-0001", NONCE))]
+    result = publish(gh, root, base, cand)
+    assert result["status"] == "dispatched" and result["run_id"] == 9
+    assert result["ack"] == "200_correlated"
+    assert [c[0] for c in gh.calls].count("dispatch") == 1
+
+
+def test_200_ack_run_lookup_403_is_not_bypassed(repo):
+    root, base, cand = repo
+    gh = LaggingRunGitHub(base, ack=(200, {"workflow_run_id": 9}), status=403)
+    gh.runs = [gh.run(9, publisher.run_name("I-0001", NONCE))]
+    with pytest.raises(RuntimeError, match="403") as exc:
+        publish(gh, root, base, cand)
+    assert not isinstance(exc.value, publisher.RunNotVisible)
+    assert [c[0] for c in gh.calls].count("dispatch") == 1
+
+
 def test_200_ack_is_reread_and_a_run_not_on_pinned_main_is_not_accepted(repo):
     root, base, cand = repo
     gh = FakeGitHub(base, ack=(200, {"workflow_run_id": 9}))

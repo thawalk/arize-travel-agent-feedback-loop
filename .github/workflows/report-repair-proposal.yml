@@ -1,0 +1,62 @@
+# Manual, report-only. Opens one draft PR for a finished feedback-loop run whose sealed
+# verdict is BLOCKED only by inconclusive coverage, titled and described as NOT ACCEPTED.
+# It does not grade, post statuses, approve, ready, merge or deploy. A passing run is
+# left to feedback-loop.yml. Only trusted main is checked out. The candidate is fetched
+# as git objects by the helper and never checked out or executed.
+name: report-repair-proposal
+run-name: report-repair-proposal ${{ inputs.run_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id: { description: "Completed feedback-loop run ID", required: true, type: string }
+
+permissions: {}
+
+concurrency:
+  group: report-repair-proposal
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: >-
+      github.repository == 'thawalk/arize-travel-agent-feedback-loop'
+      && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    env:
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - name: Validate the input as data
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]{1,20}$ ]]
+
+      - name: Check out trusted main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install trusted host dependencies
+        working-directory: trusted
+        run: |
+          set -euo pipefail
+          python -m pip install "uv==0.12.14"
+          uv sync --frozen --no-dev
+
+      - name: Report the proposal
+        working-directory: trusted
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --frozen --no-dev python scripts/report_repair_proposal.py --run-id "$RUN_ID"

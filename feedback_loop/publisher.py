@@ -20,7 +20,9 @@ Dispatch acknowledgement: current REST docs describe a 200 body with `workflow_r
 and a 204 with no body has also been documented historically. A returned run ID is
 re-read and its identity checked. A 204 is correlated by a unique `run-name` nonce among
 dispatch runs on main created since the request, with a bounded poll. Exactly one
-matching run is required, otherwise the dispatch is not marked accepted.
+matching run is required, otherwise the dispatch is not marked accepted. A returned run
+ID that reads back 404 (created but not yet visible) uses the same read-only nonce
+correlation and must match that ID. The dispatch is never sent twice.
 
 The credential is an explicit argument. This module never reads the Keychain, `gh`
 OAuth, the environment or any file for a token.
@@ -129,6 +131,10 @@ def preconditions(verdict: dict, *, candidate_sha: str, main_sha: str, patch: by
     return reasons
 
 
+class RunNotVisible(RuntimeError):
+    """The run lookup returned 404. Any other HTTP failure stays a plain RuntimeError."""
+
+
 def _run_identity(run: dict, main_sha: str, name: str) -> list[str]:
     reasons = []
     if (run.get("path") or "").split("@")[0] != WORKFLOW_PATH:
@@ -147,14 +153,19 @@ def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_
     name = run_name(inputs["incident_id"], inputs["nonce"])
     since = (now or dt.datetime.now(dt.UTC)) - dt.timedelta(seconds=60)
     code, body = gh.dispatch(WORKFLOW_FILE, "main", inputs)
-    if code == 200 and isinstance((body or {}).get("workflow_run_id"), int):
-        run = gh.get_run(body["workflow_run_id"])
-        bad = _run_identity(run, main_sha, name)
-        if bad:
-            return {"status": "needs_human", "reasons": bad, "run_id": run.get("id")}
-        return {"status": "dispatched", "run_id": run["id"], "run_url": run.get("html_url"),
-                "ack": 200}  # fmt: skip
-    if code != 204:
+    acked = (body or {}).get("workflow_run_id") if code == 200 else None
+    if isinstance(acked, int):
+        try:
+            run = gh.get_run(acked)
+        except RunNotVisible:  # only 404 falls through, a 403 or 5xx still raises
+            pass
+        else:
+            bad = _run_identity(run, main_sha, name)
+            if bad:
+                return {"status": "needs_human", "reasons": bad, "run_id": run.get("id")}
+            return {"status": "dispatched", "run_id": run["id"], "run_url": run.get("html_url"),
+                    "ack": 200}  # fmt: skip
+    elif code != 204:
         return {"status": "failed", "reasons": [f"dispatch_rejected:{code}"]}
     for attempt in range(attempts):
         runs = [r for r in gh.list_runs(WORKFLOW_FILE, since) if r.get("display_title") == name]
@@ -162,10 +173,13 @@ def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_
             return {"status": "needs_human", "reasons": ["run_correlation_ambiguous"]}
         if runs:
             bad = _run_identity(runs[0], main_sha, name)
+            if acked is not None and runs[0].get("id") != acked:
+                bad.append("run_id_differs_from_ack")
             if bad:
                 return {"status": "needs_human", "reasons": bad, "run_id": runs[0].get("id")}
             return {"status": "dispatched", "run_id": runs[0]["id"],
-                    "run_url": runs[0].get("html_url"), "ack": 204}  # fmt: skip
+                    "run_url": runs[0].get("html_url"),
+                    "ack": 204 if acked is None else "200_correlated"}  # fmt: skip
         if attempt + 1 < attempts:
             sleep(wait_s)
     return {"status": "failed", "reasons": ["run_not_found_after_dispatch"]}
@@ -290,6 +304,8 @@ class RestGitHub:
 
     def get_run(self, run_id: int) -> dict:
         code, body = self._call("GET", f"/actions/runs/{int(run_id)}")
+        if code == 404:
+            raise RunNotVisible("run lookup HTTP 404")
         if code != 200:
             raise RuntimeError(f"run lookup HTTP {code}")
         return body
