@@ -761,6 +761,20 @@ def turn_checks(case: dict, turn_index: int) -> list[dict]:
     return [case["checks"][i] for i in mapping[turn_index]]
 
 
+def reference_checks(case: dict, turn_index: int) -> dict[str, list[dict]]:
+    """Truth for claims, per tool: this turn's checks for that tool if it has any, else all
+    of that tool's checks from the most recent earlier turn of the same case. Never a union
+    across turns and never a later turn. Tool calls are still matched to this turn only."""
+    out = {}
+    for t in range(turn_index, -1, -1):
+        found = {}
+        for check in turn_checks(case, t):
+            found.setdefault(check["tool"], []).append(check)
+        for tool, checks in found.items():
+            out.setdefault(tool, checks)
+    return out
+
+
 def _finding(rule, outcome, entity=None, detail=None, source=None) -> dict:
     return {"rule": rule, "outcome": outcome, "entity": entity, "detail": detail, "source": source}
 
@@ -879,6 +893,7 @@ def grade(case: dict, turn_index: int, observation: dict, extraction: Extraction
         return _verdict(findings, offered=None, checks=checks, case=case, turn_index=turn_index)
 
     data = extraction.data
+    truth = reference_checks(case, turn_index)
     offered = 0
     for claim in data["claims"]:
         entity, kind = claim["entity"], claim["entity_type"]
@@ -902,20 +917,20 @@ def grade(case: dict, turn_index: int, observation: dict, extraction: Extraction
                 findings.append(_finding("entity_not_in_data", FAIL, entity, kind, source))
             continue
         tool = "search_hotels" if kind == "hotel" else "search_flights"
-        if tool not in by_tool:
+        if tool not in truth:
             findings.append(_finding("no_truth_for_claim", UNKNOWN, entity, kind))
             continue
         if kind == "hotel":
-            readings, extra = _readings(claim["stay"], by_tool[tool], chosen.get(tool))
+            readings, extra = _readings(claim["stay"], truth[tool], chosen.get(tool))
             per_reading = [_hotel_claim(claim, fixture, r, source) for r in readings]
             findings += extra + min(per_reading, key=_fails)
         else:
-            findings += _flight_claim(claim, fixture, by_tool[tool][0], source)
+            findings += _flight_claim(claim, fixture, truth[tool][0], source)
 
     for total in data["combined_totals"]:
-        findings += _combined_total(total, by_tool, chosen)
+        findings += _combined_total(total, truth, chosen)
     for diff in data["price_differences"]:
-        findings += _price_difference(diff, by_tool, chosen)
+        findings += _price_difference(diff, truth, chosen)
 
     return _verdict(findings, offered, checks, case, turn_index, data)
 

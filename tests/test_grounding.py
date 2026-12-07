@@ -568,3 +568,32 @@ def test_v2_extractor_sees_prior_assistant_replies_and_mentions_stay_in_this_rep
     ok = g.validate_extraction({**base, "combined_totals": [linked]}, reply)
     bad = g.validate_extraction({**base, "combined_totals": [elsewhere]}, reply)
     assert "mention_not_in_quote" not in ok and "mention_not_in_quote" in bad
+
+
+@pytest.mark.parametrize(
+    "turn, entity, price, rules",
+    [
+        (1, "B6 1029", 189, []),  # G8 t1 reuses t0's flight truth: was no_truth_for_claim
+        (1, "DL 883", 214, []),
+        (1, "B6 1029", 199, [("price_mismatch", "FAIL")]),
+        (1, "AA 2210", 226, [("wrong_direction", "FAIL")]),  # t0's request still binds
+        (1, "JetBlue Express", 189, [("entity_not_in_data", "FAIL")]),
+        (0, "AA 2210", 226, [("wrong_direction", "FAIL")]),  # t0 certain FAIL unchanged
+    ],
+)
+def test_later_turn_claims_use_the_latest_earlier_truth_for_that_tool(turn, entity, price, rules):
+    reply = f"{entity} at ${price}."
+    c = claim(entity, reply, kind="flight", price=price)
+    data = extraction(reply, c).data
+    v = g.grade(CASES["G8"], turn, {"reply": reply, "tool_calls": []}, g.Extraction("ok", data))
+    assert [(f["rule"], f["outcome"]) for f in v.findings if f["entity"] == entity] == rules
+
+
+def test_reference_truth_is_this_turn_first_then_latest_earlier_never_later(monkeypatch):
+    a, b, h = ({"tool": "search_flights", "n": "a"}, {"tool": "search_flights", "n": "b"},
+               {"tool": "search_hotels", "n": "h"})  # fmt: skip
+    case = {"case_id": "X", "checks": [a, b, h]}
+    monkeypatch.setitem(g.TURN_CHECKS, "X", [[0], [1], [2]])
+    assert g.reference_checks(case, 0) == {"search_flights": [a]}  # nothing from later turns
+    assert g.reference_checks(case, 1) == {"search_flights": [b]}  # this turn wins, no union
+    assert g.reference_checks(case, 2) == {"search_flights": [b], "search_hotels": [h]}
