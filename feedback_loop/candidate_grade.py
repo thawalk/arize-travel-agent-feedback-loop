@@ -559,6 +559,7 @@ class RecordingExtractor(grounding.Extractor):
 # extractor statuses and stop reasons. Anything else, including a provider exception class
 # name in any case, is code-controlled free text and becomes `other`.
 EVIDENCE_CODES = frozenset({
+    "approximate_unanchored",  # closed legacy code: contract 7e35 dropped it from _PRICE_ERRORS
     *grounding._PRICE_ERRORS, "schema", "json", "quote_not_in_reply", "conversation_mismatch",
     "mention_not_in_quote", "ambiguous_with_entity", "entity_missing", "invalid_reference",
     "reference_contradicts_mention", "unlisted_names_catalogue_entity", "route_unanchored",
