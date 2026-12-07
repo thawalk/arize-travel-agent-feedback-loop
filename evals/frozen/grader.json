@@ -1,21 +1,21 @@
 {
   "kind": "frozen_grader",
-  "grader_version": "price_availability_v1@7e35272e005c+contract.v2",
-  "rubric_sha256": "7e35272e005c5a1b6a584e51354d2b48b3c08fa28d693d54814d69e45d7bbb73",
+  "grader_version": "price_availability_v1@89e91d92c664+contract.v2",
+  "rubric_sha256": "89e91d92c66433d2fbd87f3a32624501a38934b010748de1fe40ebe28dc0da6d",
   "provider": "anthropic",
   "agent_model": "claude-haiku-4-5",
   "accepted_by": "Tharun (project operator, controlled-demo freeze authorized)",
   "approval_scope": "controlled_demo",
   "not": "project proxy approval for a controlled demo, not customer acceptance or validated judge accuracy",
   "base_grades": {
-    "grade_sha256": "7e449858e9162659cb042070a30997cceb38322afacfa12ee8ee6fac70db97e9",
-    "source_commit": "66aa68ac4fcb658825cf391946b975c63415d14c",
-    "grades_jsonl_sha256": "f1ae1b99042e66ab0bc48a10e7557a94e9783be388011d1d2cccf54bed4bc6b7",
-    "grading_source_sha256": "77d229fcf03185b45f9e43cca0b69fd7f981a204fb7fe74eb1f5ea7f523734c2"
+    "grade_sha256": "9a9da9c758dc91150a98c4aef7b47f4fb06f28bac33f2cbc661f60d89bb5a301",
+    "source_commit": "dd56ae31dc438185767bd1dea4f8f0b0a7680db5",
+    "grades_jsonl_sha256": "a5dbe9ac1024e5b3e18fc6c64f9dbf7b7fa163b8262df9650aa9373f45bebccf",
+    "grading_source_sha256": "61c3f7f7c80b2773e227e5f214d1b2adbdaa693cb6ed467fb045150b4b96041a"
   },
   "supersedes": {
-    "frozen_sha256": "18a0c4b50a3e375bf66160dec26553225a64b4aaf2bd4944f1935b02f392a5ae",
-    "rubric_sha256": "38e1963d9f87f3dfc1cad04d04f6fb9f5f90989dd9dc5eec456c1ec525eb3502"
+    "frozen_sha256": "b4c9ed7616215889ad8bb7f0e59be9d3c95fffb22e78ede1f49659cbba778261",
+    "rubric_sha256": "7e35272e005c5a1b6a584e51354d2b48b3c08fa28d693d54814d69e45d7bbb73"
   },
-  "frozen_sha256": "b4c9ed7616215889ad8bb7f0e59be9d3c95fffb22e78ede1f49659cbba778261"
+  "frozen_sha256": "de4e25eee831e8a3085d09d4212535a76ad1b08930212dd5c22703fe7a656c27"
 }

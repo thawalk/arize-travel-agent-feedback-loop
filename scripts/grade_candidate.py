@@ -15,6 +15,11 @@ repair proposal file, is the identity. Writes `<verdict_sha256>.json` (staff onl
 never overwrites an earlier verdict. A live run also writes `<verdict_sha256>.evidence.jsonl`
 (staff only, never repair context): each turn's reply, tool calls and raw extraction stages,
 appended and fsynced before the turn is graded. Exit 0 only for ACCEPT.
+
+`--replay-run-id N --source-candidate-sha SHA` (CI identity only, never with --live) is the
+cached-evidence regrade: the same captured turns of trusted run N, checked by
+scripts/evidence_replay.py, graded under the current kernel and frozen reference with fresh
+sandbox gates and zero model calls. Its verdict says mode cached_evidence.
 """
 
 import argparse
@@ -46,6 +51,8 @@ INFRA = (
     "sandbox_or_runner_error:schema_export",
     "sandbox_or_runner_error:agent_model_mismatch",
     "sandbox_or_runner_error:evidence_write_failed",
+    "sandbox_or_runner_error:replay_",
+    "replay_",
 )
 
 
@@ -125,7 +132,16 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--live", choices=("actions-secret", "stdin"))
     ap.add_argument("--github-output", type=Path)
+    ap.add_argument("--replay-run-id", default="")
+    ap.add_argument("--source-candidate-sha", default="")
     args = ap.parse_args(argv)
+    replaying = bool(args.replay_run_id or args.source_candidate_sha)
+    if replaying and not (args.replay_run_id and args.source_candidate_sha and args.ci_identity
+                          and not args.live):  # fmt: skip
+        ap.error(
+            "--replay-run-id and --source-candidate-sha go together, CI identity only, "
+            "never with --live"
+        )
 
     patch = args.patch.read_bytes()
     if args.proposal:
@@ -151,6 +167,26 @@ def main(argv=None) -> int:
         runner_factory, extract = live_factories(key, args.frozen_grader)
         observe = cg.evidence_writer(evidence, canaries=(key,) if key else ())
         del key
+    replay = None
+    if replaying:
+        import tempfile
+
+        import evidence_replay
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                replay = evidence_replay.prepare(
+                    run_id=args.replay_run_id, source_sha=args.source_candidate_sha,
+                    incident=args.ci_identity, target_case=args.target_case,
+                    base_sha=args.base_sha, patch=patch, expected_states=statuses,
+                    workdir=Path(tmp))  # fmt: skip
+        except Exception:  # API, git or artifact failure: a recorded error verdict, no fallback
+            replay = {"reasons": ["replay_source_unreadable"], "runner_factory": None,
+                      "extract": None, "provenance": {
+                          "mode": evidence_replay.MODE, "source_run_id": args.replay_run_id,
+                          "source_candidate_sha": args.source_candidate_sha,
+                          "new_model_calls": 0}}  # fmt: skip
+        runner_factory, extract = replay["runner_factory"], replay["extract"]
     verdict = cg.validate(
         proposal=proposal,
         patch=patch,
@@ -162,6 +198,7 @@ def main(argv=None) -> int:
         runner_factory=runner_factory,
         extract=extract,
         observe=observe,
+        replay=replay,
     )
     digest = verdict["verdict_sha256"]
     if evidence.exists() and not (args.out / f"{digest}.evidence.jsonl").exists():
@@ -175,6 +212,7 @@ def main(argv=None) -> int:
         with open(args.github_output, "a") as f:
             f.write(f"unit={states['unit']}\ngate={states['gate']}\nverdict_sha256={digest}\n")
     print(json.dumps({"verdict": verdict["verdict"], "verdict_sha256": digest, **states,
+                      **({"mode": verdict["mode"]} if "mode" in verdict else {}),
                       "blocking_reasons": verdict["blocking_reasons"]}, indent=2))  # fmt: skip
     return 0 if verdict["verdict"] == "ACCEPT" else 1
 

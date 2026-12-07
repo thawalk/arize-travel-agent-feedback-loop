@@ -5,6 +5,9 @@
 # Statuses go on the exact candidate SHA. The draft PR is opened by github-actions[bot]
 # so a human can review it. No step approves, readies, merges or deploys.
 # Inputs reach shell only through env variables, never ${{ }} inside run scripts.
+# replay_run_id and source_candidate_sha, both set or both empty, select the cached-evidence
+# regrade: the same captured turns of an earlier trusted run of this workflow, graded under
+# main's current kernel with fresh sandbox gates, no secret and zero model calls.
 name: feedback-loop
 run-name: feedback-loop ${{ inputs.incident_id }} ${{ inputs.nonce }}
 
@@ -19,6 +22,8 @@ on:
       fingerprint: { description: "Incident fingerprint", required: true, type: string }
       nonce: { description: "Run correlation nonce", required: true, type: string }
       target_case: { description: "DEV target case from the sealed verdict", required: true, type: string }
+      replay_run_id: { description: "Cached-evidence regrade: source run ID, else empty", required: false, default: "", type: string }
+      source_candidate_sha: { description: "Cached-evidence regrade: source candidate SHA, else empty", required: false, default: "", type: string }
 
 permissions: {}
 
@@ -35,6 +40,8 @@ env:
   FINGERPRINT: ${{ inputs.fingerprint }}
   NONCE: ${{ inputs.nonce }}
   TARGET_CASE: ${{ inputs.target_case }}
+  REPLAY_RUN_ID: ${{ inputs.replay_run_id }}
+  SOURCE_CANDIDATE_SHA: ${{ inputs.source_candidate_sha }}
 
 jobs:
   grade:
@@ -44,21 +51,28 @@ jobs:
     environment: trusted-grader
     permissions:
       contents: read
+      actions: read  # cached-evidence mode reads the source run and its artifact
+      statuses: read  # and the bot's statuses on the source candidate
     outputs:
-      unit: ${{ steps.verdict.outputs.unit }}
-      gate: ${{ steps.verdict.outputs.gate }}
+      unit: ${{ steps.verdict.outputs.unit || steps.replay.outputs.unit }}
+      gate: ${{ steps.verdict.outputs.gate || steps.replay.outputs.gate }}
     steps:
       - name: Validate inputs as data
         run: |
           set -euo pipefail
-          [[ "$INCIDENT_ID" =~ ^I-[0-9]{4}$ ]]
-          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$BASE_SHA" == "$GITHUB_SHA" ]]
-          [[ "$PATCH_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          [[ "$VERDICT_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          [[ "$FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]
-          [[ "$NONCE" =~ ^[0-9a-f]{16}$ ]]
-          [[ "$TARGET_CASE" =~ ^(G[0-9]{1,2}|C-H[0-9])$ ]]  # DEV split is checked by the grader
+          # Explicit exits: bash before 4.1 ignores a failing [[ ]] under set -e.
+          [[ "$INCIDENT_ID" =~ ^I-[0-9]{4}$ ]] || exit 1
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [[ "$BASE_SHA" == "$GITHUB_SHA" ]] || exit 1
+          [[ "$PATCH_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          [[ "$VERDICT_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          [[ "$FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          [[ "$NONCE" =~ ^[0-9a-f]{16}$ ]] || exit 1
+          [[ "$TARGET_CASE" =~ ^(G[0-9]{1,2}|C-H[0-9])$ ]] || exit 1  # DEV split: the grader
+          if [[ -n "${REPLAY_RUN_ID:-}" || -n "${SOURCE_CANDIDATE_SHA:-}" ]]; then
+            [[ "$REPLAY_RUN_ID" =~ ^[0-9]{1,20}$ ]] || exit 1
+            [[ "$SOURCE_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          fi
 
       - name: Check out trusted main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -106,6 +120,7 @@ jobs:
       # Frozen grader and immutable base grades are staff artifacts on main. Missing
       # ones, a missing secret, a missing sandbox or any UNKNOWN make this `error`.
       - name: Grade the candidate
+        if: inputs.replay_run_id == ''
         id: verdict
         working-directory: trusted
         env:
@@ -122,6 +137,30 @@ jobs:
             --base-grades evals/frozen/base_grades \
             --out "$RUNNER_TEMP/verdicts" \
             --live actions-secret \
+            --github-output "$GITHUB_OUTPUT" || true
+          grep -q '^gate=' "$GITHUB_OUTPUT"
+
+      # No model secret here. The source run, artifact and statuses are read with this run's
+      # own read-only token, and every mismatch is a replay_* error, never a sampled fallback.
+      - name: Regrade the candidate from cached evidence
+        if: inputs.replay_run_id != ''
+        id: replay
+        working-directory: trusted
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHON_DOTENV_DISABLED: "1"
+        run: |
+          set -uo pipefail
+          uv run --frozen --no-dev python scripts/grade_candidate.py \
+            --patch "$RUNNER_TEMP/candidate.patch" \
+            --base-sha "$BASE_SHA" \
+            --target-case "$TARGET_CASE" \
+            --ci-identity "$INCIDENT_ID" \
+            --frozen-grader evals/frozen/grader.json \
+            --base-grades evals/frozen/base_grades \
+            --out "$RUNNER_TEMP/verdicts" \
+            --replay-run-id "$REPLAY_RUN_ID" \
+            --source-candidate-sha "$SOURCE_CANDIDATE_SHA" \
             --github-output "$GITHUB_OUTPUT" || true
           grep -q '^gate=' "$GITHUB_OUTPUT"
 
@@ -153,11 +192,13 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          description="trusted main grader"
+          [[ -z "${REPLAY_RUN_ID:-}" ]] || description="trusted main cached-evidence regrade"
           state() { case "$1" in success|failure) echo "$1" ;; *) echo error ;; esac; }
           for pair in "feedback-loop/unit:$UNIT" "feedback-loop/v1-gate:$GATE"; do
             gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$CANDIDATE_SHA" \
               -f state="$(state "${pair#*:}")" -f context="${pair%%:*}" \
-              -f target_url="$RUN_URL" -f description="trusted main grader"
+              -f target_url="$RUN_URL" -f description="$description"
           done
 
       # A fresh PR is opened as a draft. An existing one is refreshed only if it is this repo's
@@ -173,11 +214,19 @@ jobs:
           [[ "$FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || exit 1
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          mode=""
+          if [[ -n "${REPLAY_RUN_ID:-}" ]]; then
+            [[ "$REPLAY_RUN_ID" =~ ^[0-9]{1,20}$ ]] || exit 1
+            [[ "$SOURCE_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            mode=$(printf 'Cached-evidence regrade of source run %s, not a fresh agent execution. The same captured candidate turns of source candidate %s were regraded under the current main kernel and frozen reference, with fresh sandbox unit, regression and boundary gates and 0 new model calls.\n\nsource run: %s/%s/actions/runs/%s' \
+              "$REPLAY_RUN_ID" "$SOURCE_CANDIDATE_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$REPLAY_RUN_ID")
+            mode+=$'\n\n'  # $(...) dropped the trailing blank line
+          fi
           head="repair/$INCIDENT_ID"
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$head" | jq -r .object.sha)" == "$CANDIDATE_SHA" ]] || exit 1
           title="Repair $INCIDENT_ID"
-          body=$(printf 'Automated repair candidate for %s. Trusted CI on main graded it: feedback-loop/unit success, feedback-loop/v1-gate success.\n\ngrader run: %s\nbase (main at grade time): %s\ncandidate: %s\npublisher local verdict sha256 (dispatch input, not the CI verdict): %s\nfingerprint: %s\n\nHeld-out details are staff artifacts on the run. Human review required.\n' \
-            "$INCIDENT_ID" "$RUN_URL" "$BASE_SHA" "$CANDIDATE_SHA" "$VERDICT_SHA256" "$FINGERPRINT")
+          body=$(printf '%sAutomated repair candidate for %s. Trusted CI on main graded it: feedback-loop/unit success, feedback-loop/v1-gate success.\n\ngrader run: %s\nbase (main at grade time): %s\ncandidate: %s\npublisher local verdict sha256 (dispatch input, not the CI verdict): %s\nfingerprint: %s\n\nHeld-out details are staff artifacts on the run. Human review required.\n' \
+            "$mode" "$INCIDENT_ID" "$RUN_URL" "$BASE_SHA" "$CANDIDATE_SHA" "$VERDICT_SHA256" "$FINGERPRINT")
           ours='.state == "open" and .draft == true and .user.login == "github-actions[bot]"
             and .base.ref == "main" and .base.repo.full_name == $repo and .head.ref == $head
             and .head.repo.full_name == $repo and .head.sha == $sha'

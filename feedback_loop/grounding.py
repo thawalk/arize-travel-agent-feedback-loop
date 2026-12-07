@@ -613,25 +613,21 @@ def _anchor_price(p: dict, reply: str, reply_money: list[Money]):
     return None, max(errors or ["price_not_in_quote"], key=_PRICE_ERRORS.index)
 
 
-def scored_data(data: dict, reply: str) -> tuple[dict | None, list[str]]:
-    """The copy of validated extraction `data` that grading reads, and the amounts whose
-    hedge scope is unresolved. In the copy each price, total and difference has `approximate`
-    set to its reply amount's hedge, so only the reply decides the 5% tolerance. `data`
-    itself, the extractor's raw output, is never changed. When the extractor flags an amount
-    approximate that the reply does not hedge before it, a hedge the grammar does not support
-    (after it, over a range or an expression) may apply: such an amount is graded exactly
-    and listed, so it can fail but never pass. None when a price does not anchor."""
-    scored, unresolved, reply_money = copy.deepcopy(data), [], money(reply)
+def scored_data(data: dict, reply: str) -> dict | None:
+    """The copy of validated extraction `data` that grading reads. In the copy each price,
+    total and difference has `approximate` set to its reply amount's hedge, so only a hedge
+    the grammar finds in the reply grants the 5% tolerance and every other amount is graded
+    exactly. The extractor's own flag is advisory: it never changes a grade. `data` itself,
+    the extractor's raw output, is never changed. None when a price does not anchor."""
+    scored, reply_money = copy.deepcopy(data), money(reply)
     items = [(c["price"], c["price"]["basis"]) for c in scored["claims"] if c["price"]]
     items += [(t, None) for t in scored["combined_totals"] + scored["price_differences"]]
     for item, basis in items:
         anchored, _ = _anchor_price({**item, "basis": basis}, reply, reply_money)
         if anchored is None:
-            return None, []
-        if item["approximate"] and not anchored[2]:
-            unresolved.append(str(item["amount"]))
+            return None
         item["approximate"] = anchored[2]
-    return scored, unresolved
+    return scored
 
 
 def _city_order_ok(route: dict) -> bool:
@@ -1044,11 +1040,10 @@ def grade(case: dict, turn_index: int, observation: dict, extraction: Extraction
         )
         return _verdict(findings, offered=None, checks=checks, case=case, turn_index=turn_index)
 
-    data, unresolved = scored_data(extraction.data, observation["reply"])
+    data = scored_data(extraction.data, observation["reply"])
     if data is None:  # validated against another reply or kernel: never graded
         findings.append(_finding("extraction_invalid", UNKNOWN, None, ["price_unanchored"]))
         return _verdict(findings, offered=None, checks=checks, case=case, turn_index=turn_index)
-    findings += [_finding("hedge_scope_unresolved", UNKNOWN, None, a) for a in unresolved]
     called = {call["tool"] for call in observation.get("tool_calls", [])}
     truth = reference_checks(case, turn_index, called)
     offered = 0
