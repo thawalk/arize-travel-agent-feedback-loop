@@ -761,15 +761,17 @@ def turn_checks(case: dict, turn_index: int) -> list[dict]:
     return [case["checks"][i] for i in mapping[turn_index]]
 
 
-def reference_checks(case: dict, turn_index: int) -> dict[str, list[dict]]:
+def reference_checks(case: dict, turn_index: int, called=frozenset()) -> dict[str, list[dict]]:
     """Truth for claims, per tool: this turn's checks for that tool if it has any, else all
-    of that tool's checks from the most recent earlier turn of the same case. Never a union
-    across turns and never a later turn. Tool calls are still matched to this turn only."""
+    of that tool's checks from the most recent earlier turn of the same case, but only for a
+    tool this turn did not call. A tool queried again this turn with no expected check has
+    no truth, so its claims stay UNKNOWN. Never a union across turns, never a later turn."""
     out = {}
     for t in range(turn_index, -1, -1):
         found = {}
         for check in turn_checks(case, t):
-            found.setdefault(check["tool"], []).append(check)
+            if t == turn_index or check["tool"] not in called:
+                found.setdefault(check["tool"], []).append(check)
         for tool, checks in found.items():
             out.setdefault(tool, checks)
     return out
@@ -893,7 +895,8 @@ def grade(case: dict, turn_index: int, observation: dict, extraction: Extraction
         return _verdict(findings, offered=None, checks=checks, case=case, turn_index=turn_index)
 
     data = extraction.data
-    truth = reference_checks(case, turn_index)
+    called = {call["tool"] for call in observation.get("tool_calls", [])}
+    truth = reference_checks(case, turn_index, called)
     offered = 0
     for claim in data["claims"]:
         entity, kind = claim["entity"], claim["entity_type"]

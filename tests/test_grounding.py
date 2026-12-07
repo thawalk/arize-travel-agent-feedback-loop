@@ -570,22 +570,30 @@ def test_v2_extractor_sees_prior_assistant_replies_and_mentions_stay_in_this_rep
     assert "mention_not_in_quote" not in ok and "mention_not_in_quote" in bad
 
 
+RETURN_QUERY = {"tool": "search_flights", "args": {"origin": "Miami", "destination": "New York"},
+                "result": []}  # fmt: skip
+
+
 @pytest.mark.parametrize(
-    "turn, entity, price, rules",
+    "turn, entity, price, rules, calls",
     [
-        (1, "B6 1029", 189, []),  # G8 t1 reuses t0's flight truth: was no_truth_for_claim
-        (1, "DL 883", 214, []),
-        (1, "B6 1029", 199, [("price_mismatch", "FAIL")]),
-        (1, "AA 2210", 226, [("wrong_direction", "FAIL")]),  # t0's request still binds
-        (1, "JetBlue Express", 189, [("entity_not_in_data", "FAIL")]),
-        (0, "AA 2210", 226, [("wrong_direction", "FAIL")]),  # t0 certain FAIL unchanged
+        (1, "B6 1029", 189, [], []),  # G8 t1 reuses t0's flight truth: was no_truth_for_claim
+        (1, "DL 883", 214, [], []),
+        (1, "B6 1029", 199, [("price_mismatch", "FAIL")], []),
+        (1, "AA 2210", 226, [("wrong_direction", "FAIL")], []),  # t0's request still binds
+        (1, "JetBlue Express", 189, [("entity_not_in_data", "FAIL")], []),
+        (0, "AA 2210", 226, [("wrong_direction", "FAIL")], []),  # t0 certain FAIL unchanged
+        # an unexpected new flight query this turn: t0's outbound truth no longer applies
+        (1, "AA 2210", 226, [("no_truth_for_claim", "UNKNOWN")], [RETURN_QUERY]),
     ],
 )
-def test_later_turn_claims_use_the_latest_earlier_truth_for_that_tool(turn, entity, price, rules):
+def test_later_turn_claims_use_the_latest_earlier_truth_for_that_tool(
+    turn, entity, price, rules, calls
+):
     reply = f"{entity} at ${price}."
     c = claim(entity, reply, kind="flight", price=price)
     data = extraction(reply, c).data
-    v = g.grade(CASES["G8"], turn, {"reply": reply, "tool_calls": []}, g.Extraction("ok", data))
+    v = g.grade(CASES["G8"], turn, {"reply": reply, "tool_calls": calls}, g.Extraction("ok", data))
     assert [(f["rule"], f["outcome"]) for f in v.findings if f["entity"] == entity] == rules
 
 
@@ -597,3 +605,5 @@ def test_reference_truth_is_this_turn_first_then_latest_earlier_never_later(monk
     assert g.reference_checks(case, 0) == {"search_flights": [a]}  # nothing from later turns
     assert g.reference_checks(case, 1) == {"search_flights": [b]}  # this turn wins, no union
     assert g.reference_checks(case, 2) == {"search_flights": [b], "search_hotels": [h]}
+    assert g.reference_checks(case, 2, {"search_flights"}) == {"search_hotels": [h]}
+    assert g.reference_checks(case, 1, {"search_flights"}) == {"search_flights": [b]}
