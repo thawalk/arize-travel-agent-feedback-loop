@@ -44,7 +44,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -407,6 +407,74 @@ conversation holds the earlier user messages and the assistant's earlier replies
 resolve what a mention in this reply refers to, but extract claims from this reply alone."""
 
 
+# Completion may only add another price to a claim that already exists: the host clones
+# that claim and changes only `price`, so no entity, offer, polarity or reference is new.
+COMPLETION_SCHEMA = _obj(
+    {
+        "prices": {
+            "type": "array",
+            "items": _obj(
+                {"claim_index": _N, "price": CLAIM_SCHEMA["properties"]["price"]["anyOf"][0]}
+            ),
+        }
+    }
+)
+COMPLETION_LIMIT = 1  # completion calls per initial extraction, never more
+COMPLETION_PROMPT = (
+    """An earlier extraction of this reply, made under the instructions below, does not \
+account for some amounts of money in the reply. They are listed in <uncovered_amounts>, copied \
+from the reply. For each uncovered amount that is another price of a hotel or flight the \
+earlier extraction already claims, return that claim's position in its claims list \
+(claim_index, counting from 0) and the price, filled in exactly as a claim's price under the \
+instructions below. Return nothing else: no new hotel or flight, no total, no difference, and \
+no change to the earlier extraction. Leave prices empty when nothing applies.
+
+"""
+    + EXTRACTOR_PROMPT
+)
+
+
+def completion_eligible(initial, reply: str) -> list[dict]:
+    """The uncovered amount spans when the initial extraction is eligible for the one
+    completion call, else []. Eligible only when it parsed, and re-validation finds no error
+    but uncovered_amount. A valid result or any other error is never completed."""
+    if initial.status != "invalid" or initial.data is None:
+        return []
+    diagnostics = []
+    if validate_extraction(initial.data, reply, diagnostics) != ["uncovered_amount"]:
+        return []
+    return [d for d in diagnostics if d["code"] == "uncovered_amount"]
+
+
+def merge_completion(data: dict, additions: dict, reply: str, spans: list[dict]):
+    """(merged data, errors). Each addition clones the existing claim at `claim_index` with
+    only its price replaced, appended after the unchanged claims. Every added price quote
+    must contain an uncovered amount span and anchor to it. The merged data then goes
+    through the full validator, so wrong, extra or unanchored money stays invalid."""
+    reply_money = money(reply)
+    by_span = {(m.start, m.end): m for m in reply_money}
+    uncovered = [by_span[(d["start"], d["end"])] for d in spans]
+    errors, added = [], []
+    for item in additions["prices"]:
+        index, price = item["claim_index"], item["price"]
+        if not (isinstance(index, int) and 0 <= index < len(data["claims"])):
+            errors.append("completion_bad_index")
+            continue
+        anchored, _ = _anchor_price(price, reply, reply_money)
+        inside = any(_inside((m.start, m.end), [span])
+                     for span in _spans(reply, price["quote"]) for m in uncovered)  # fmt: skip
+        if not inside or anchored not in {(m.amount, m.currency) for m in uncovered}:
+            errors.append("completion_outside_uncovered")
+        added.append({**data["claims"][index], "price": price})
+    merged = {**data, "claims": data["claims"] + added}
+    canon = lambda v: json.dumps(v, sort_keys=True, ensure_ascii=False)  # noqa: E731
+    if canon(merged["claims"][: len(data["claims"])]) != canon(data["claims"]) or any(
+        canon(merged[k]) != canon(data[k]) for k in data if k != "claims"
+    ):
+        errors.append("completion_not_append_only")
+    return merged, sorted(set(errors + validate_extraction(merged, reply)))
+
+
 def _schema_errors(value, schema, path="$") -> list[str]:
     """Validator for the JSON-schema subset above, so the model's output is checked
     against exactly the schema it was asked for."""
@@ -669,6 +737,9 @@ class Extraction:
     usage: dict | None = None  # None when the provider response carried no usage
     # Reply offsets of uncovered spans on an invalid result ({"code", "start", "end"}).
     diagnostics: list = field(default_factory=list)
+    # Coverage completion receipt ({"status", "model", "usage", "added"}), None when the
+    # initial extraction was not eligible, so no completion call was made.
+    completion: dict | None = None
 
 
 class Extractor:
@@ -682,18 +753,68 @@ class Extractor:
 
     def __call__(self, reply: str, user_messages: list[str], prior_replies=()) -> Extraction:
         """`prior_replies[i]` is the assistant's reply to `user_messages[i]`, so there is one
-        fewer than user messages. A mismatched history is an error, never a guess."""
+        fewer than user messages. A mismatched history is an error, never a guess.
+        Stage 1 is the initial extraction. Stage 2 is `complete`, at most one call."""
         if len(prior_replies) != max(len(user_messages) - 1, 0):
             return Extraction("error", errors=["conversation_mismatch"])
+        content = self._context(reply, user_messages, prior_replies)
+        initial = self._request(EXTRACTOR_PROMPT, EXTRACTION_SCHEMA, content)
+        if initial.data is not None:
+            diagnostics = []
+            errors = validate_extraction(initial.data, reply, diagnostics)
+            initial.status, initial.errors, initial.diagnostics = (
+                "invalid" if errors else "ok",
+                errors,
+                diagnostics,
+            )
+        return self.complete(initial, reply, user_messages, prior_replies)
+
+    def complete(self, initial: Extraction, reply, user_messages, prior_replies=()) -> Extraction:
+        """Coverage completion: when `initial` is eligible, ONE call that may only append
+        items for the uncovered amounts. It sees the reply, conversation, catalogue, the
+        initial extraction and the uncovered spans, never truth, labels or expectations.
+        Accepted only if the merge is append-only and fully valid. Otherwise the initial
+        result stands (invalid, so UNKNOWN) with the completion receipt attached."""
+        spans = completion_eligible(initial, reply)
+        if not spans:
+            return initial
+        content = (
+            self._context(reply, user_messages, prior_replies)
+            + f"\n<extraction>{json.dumps(initial.data, ensure_ascii=False)}</extraction>"
+            + "\n<uncovered_amounts>"
+            + json.dumps([reply[d["start"] : d["end"]] for d in spans], ensure_ascii=False)
+            + "</uncovered_amounts>"
+        )
+        extra = self._request(COMPLETION_PROMPT, COMPLETION_SCHEMA, content, COMPLETION_SCHEMA)
+        receipt = {"status": extra.status, "model": extra.model, "usage": extra.usage,
+                   "added": None}  # fmt: skip
+        failed = replace(initial, completion=receipt,
+                         errors=initial.errors + [f"completion_{extra.status}"])  # fmt: skip
+        if extra.status != "ok":
+            return failed
+        merged, errors = merge_completion(initial.data, extra.data, reply, spans)
+        receipt["added"] = {"claims": len(extra.data["prices"])}
+        if errors:
+            receipt["status"] = "rejected"
+            return replace(failed, errors=initial.errors + ["completion_rejected"] + errors)
+        return replace(initial, status="ok", data=merged, errors=[], diagnostics=[],
+                       completion=receipt)  # fmt: skip
+
+    @staticmethod
+    def _context(reply, user_messages, prior_replies) -> str:
         catalogue = {
             "hotels": sorted(h["name"] for h in oracle.HOTELS),
             "flights": sorted(f["flight_number"] for f in oracle.FLIGHTS),
         }
         history = json.dumps(conversation(user_messages, prior_replies), ensure_ascii=False)
-        content = (
+        return (
             f"<catalogue>{json.dumps(catalogue, ensure_ascii=False)}</catalogue>\n"
             f"<conversation>{history}</conversation>\n<reply>{reply}</reply>"
         )
+
+    def _request(self, system, schema, content, validate_schema=None) -> Extraction:
+        """One structured call. Data is only parsed here (and schema-checked when
+        `validate_schema` is given). Provider failures are explicit statuses."""
         try:
             client = self.client.with_options(
                 max_retries=self.config["max_retries"], timeout=self.config["timeout_s"]
@@ -701,11 +822,11 @@ class Extractor:
             response = client.messages.create(
                 model=self.config["model"],
                 max_tokens=self.config["max_tokens"],
-                system=EXTRACTOR_PROMPT,
+                system=system,
                 messages=[{"role": "user", "content": content}],
                 output_config={
                     "effort": self.config["effort"],
-                    "format": {"type": "json_schema", "schema": EXTRACTION_SCHEMA},
+                    "format": {"type": "json_schema", "schema": schema},
                 },
             )
         except Exception as exc:  # provider, timeout, auth: unknown, never pass
@@ -733,10 +854,9 @@ class Extractor:
             data = json.loads(text)
         except ValueError:
             return Extraction("invalid", errors=["json"], **base)
-        diagnostics = []
-        errors = validate_extraction(data, reply, diagnostics)
-        if errors:  # parsed data is kept for attribution, never graded (status is not ok)
-            return Extraction("invalid", data=data, errors=errors, diagnostics=diagnostics, **base)
+        if validate_schema is not None and _schema_errors(data, validate_schema):
+            return Extraction("invalid", errors=["schema"], **base)
+        # parsed data is kept for attribution, never graded unless the caller marks it ok
         return Extraction("ok", data=data, **base)
 
 
@@ -1118,6 +1238,14 @@ def contract() -> dict:
         "relative_date_turns": [list(t) for t in sorted(RELATIVE_DATE_TURNS)],
         "approx_tolerance": str(APPROX_TOLERANCE),
         "extractor": extractor,
+        "completion": {
+            "prompt_sha256": hashlib.sha256(COMPLETION_PROMPT.encode()).hexdigest(),
+            "schema_sha256": hashlib.sha256(
+                json.dumps(COMPLETION_SCHEMA, sort_keys=True).encode()
+            ).hexdigest(),
+            "limit": COMPLETION_LIMIT,
+            "eligible": "parsed, and re-validation errors are exactly [uncovered_amount]",
+        },
         "files": files,
     }
     digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()

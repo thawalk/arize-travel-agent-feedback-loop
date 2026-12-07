@@ -37,6 +37,30 @@ def extraction_meta(extraction) -> dict:
         if extraction.model in MODELS
         else "other",
         "usage": None if usage is None else {k: _count(usage.get(k)) for k in USAGE_KEYS},
+        "completion": _completion_meta(extraction.completion),
+    }
+
+
+_COMPLETION_STATUSES = STATUSES | {"rejected"}
+
+
+def _completion_meta(receipt) -> dict | None:
+    """The coverage completion receipt, typed: separate model and usage, never merged
+    into the initial call's, so the two calls are billed once each."""
+    if not isinstance(receipt, dict):
+        return None
+    usage, added = receipt.get("usage"), receipt.get("added")
+    return {
+        "status": receipt.get("status")
+        if receipt.get("status") in _COMPLETION_STATUSES
+        else "other",
+        "model": receipt.get("model") if receipt.get("model") in MODELS else "other",
+        "usage": {k: _count(usage.get(k)) for k in USAGE_KEYS} if isinstance(usage, dict) else None,
+        "added": {
+            k: _count(added.get(k)) for k in ("claims", "combined_totals", "price_differences")
+        }
+        if isinstance(added, dict)
+        else None,
     }
 
 

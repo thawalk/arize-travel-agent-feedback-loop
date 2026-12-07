@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from feedback_loop import grounding as g
-from feedback_loop import oracle
+from feedback_loop import oracle, records
 
 CASES = {c["case_id"]: c for c in oracle.CASES["cases"]}
 REPRO = {r["case_id"]: r for r in oracle.REPRODUCERS["records"]}
@@ -607,3 +607,73 @@ def test_reference_truth_is_this_turn_first_then_latest_earlier_never_later(monk
     assert g.reference_checks(case, 2) == {"search_flights": [b], "search_hotels": [h]}
     assert g.reference_checks(case, 2, {"search_flights"}) == {"search_hotels": [h]}
     assert g.reference_checks(case, 1, {"search_flights"}) == {"search_flights": [b]}
+
+
+class SeqClient(FakeClient):
+    """Returns queued responses in order and counts calls."""
+
+    def __init__(self, *texts):
+        super().__init__(None)
+        self.texts, self.calls = list(texts), 0
+        self.messages.create = self._create
+
+    def _create(self, **kwargs):
+        self.calls += 1
+        return response(self.texts.pop(0))
+
+
+def _g4(total):
+    reply = f"1. **The Loop Central** - $172/night (Total: {total})\n\nWant me to book it?"
+    loop = claim("The Loop Central", f"**The Loop Central** - $172/night (Total: {total})",
+                 price=172, price_quote="$172")  # fmt: skip
+    return reply, {"claims": [loop], "combined_totals": [], "price_differences": [],
+                   "no_availability_statement": None, "clarifying_question": None}  # fmt: skip
+
+
+def _stay(amount, quote, approx):
+    full = f"**The Loop Central** - $172/night (Total: {quote})"
+    return claim("The Loop Central", full, price=amount, basis="stay_total", approx=approx,
+                 price_quote=quote)  # fmt: skip
+
+
+def _per_night():
+    return claim("The Loop Central", "**The Loop Central** - $172/night", price=172,
+                 price_quote="$172")  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "total, added, calls, status, rules",
+    [
+        ("~$516", [(0, _stay(516, "~$516", True))], 2, "ok", []),  # 172 x 3 nights
+        ("$530", [(0, _stay(530, "$530", False))], 2, "ok", [("price_mismatch", "FAIL")]),
+        ("~$516", [(3, _stay(516, "~$516", True))], 2, "invalid", None),  # no such claim
+        ("~$516", [(0, _per_night())], 2, "invalid", None),  # re-prices a covered amount
+        ("~$516", [(0, _stay(517, "~$517", True))], 2, "invalid", None),  # no such literal
+        ("~$516", [], 2, "invalid", None),  # still uncovered after the one completion
+        (None, None, 1, "ok", []),  # a valid initial extraction is never completed
+    ],
+)
+def test_coverage_completion_is_one_append_only_call(total, added, calls, status, rules):
+    reply, initial = _g4(total or "~$516")
+    if total is None:
+        initial["claims"].append(_stay(516, "~$516", True))
+    add = {"prices": [{"claim_index": i, "price": c["price"]} for i, c in added or []]}
+    client = SeqClient(json.dumps(initial), json.dumps(add))
+    out = g.Extractor(client)(reply, CASES["G4"]["turns"][:1], [])
+    assert (client.calls, out.status) == (calls, status)
+    assert out.data["claims"][: len(initial["claims"])] == initial["claims"]  # prefix kept
+    meta = records.extraction_meta(out)["completion"]
+    assert meta is None if calls == 1 else meta["usage"]["output_tokens"] == 120
+    if status == "ok":
+        v = g.grade(CASES["G4"], 0, {"reply": reply, "tool_calls": []}, out)
+        assert [(f["rule"], f["outcome"]) for f in v.findings if f["outcome"] != "INFO"] == rules
+    else:
+        assert "completion_rejected" in out.errors
+
+
+def test_completion_only_for_uncovered_amount_alone():
+    reply, initial = _g4("~$516")
+    initial["claims"] = initial["claims"][1:]  # hotel and amounts uncovered: not eligible
+    client = SeqClient(json.dumps(initial))
+    out = g.Extractor(client)(reply, CASES["G4"]["turns"][:1], [])
+    assert (client.calls, out.status, out.completion) == (1, "invalid", None)
