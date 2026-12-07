@@ -1,0 +1,104 @@
+# Infra checks: plumbing tests for the reviewed infrastructure branch only.
+# This is NOT trusted candidate grading. A green run proves that the reviewed code's
+# offline tests, lint and lock pass on Linux. It waives no frozen grader, base grades
+# or human labels. Repair candidates are graded only by feedback-loop.yml from main.
+#
+# Why a candidate never runs here: the trigger is push to one named branch only, and
+# the first step fails (red, not skipped) unless this is the expected repository and
+# ref. Before any Python runs, agent/, data/ and scripts/generate_traffic.py must equal
+# the official starter commit, and tests/regression must not exist. A repair branch
+# changes exactly those paths, so its code would never be imported or tested on the
+# host. This is a workflow gate against the repair model, not protection against
+# someone with repository write access, who can edit this file.
+#
+# No secrets are referenced, the token is read-only, and no step talks to a model,
+# Arize or any paid API. Tests use fakes and mock transports.
+name: Infra checks
+
+on:
+  push:
+    branches: [feat/integrated-loop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: infra-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_DOTENV_DISABLED: "1"
+  ANTHROPIC_API_KEY: feedback-loop-no-key  # non-secret placeholder, stops SDK discovery
+  STARTER_SHA: 0080b11c141065cf502be0716e3515eedcc752a6
+  UV_VERSION: "0.12.14"
+
+jobs:
+  infra:
+    name: Infra checks (no secrets, not trusted grading)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Guard repository and ref
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "thawalk/arize-travel-agent-feedback-loop" ]] || { echo "wrong repository" >&2; exit 1; }
+          [[ "$GITHUB_REF" == "refs/heads/feat/integrated-loop" ]] || { echo "wrong ref" >&2; exit 1; }
+          [[ "$GITHUB_EVENT_NAME" == "push" ]] || { echo "wrong event" >&2; exit 1; }
+
+      - name: Check out the pushed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # the starter commit is needed for the guard below
+          persist-credentials: false
+
+      - name: Guard the starter agent and generated tests before any Python
+        run: |
+          set -euo pipefail
+          git cat-file -e "${STARTER_SHA}^{commit}" || { echo "starter commit missing" >&2; exit 1; }
+          git diff --exit-code --stat "$STARTER_SHA" HEAD -- agent data scripts/generate_traffic.py \
+            || { echo "starter agent, data or generator changed: candidate content" >&2; exit 1; }
+          if [[ -e tests/regression ]] || [[ -n "$(git diff --name-only "$STARTER_SHA" HEAD -- tests/regression)" ]]; then
+            echo "tests/regression present: candidate content, not infrastructure" >&2
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install locked dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check "uv==${UV_VERSION}"
+          uv lock --check
+          uv sync --frozen
+
+      - name: Lint and format
+        run: |
+          set -euo pipefail
+          uv run --frozen ruff check .
+          uv run --frozen ruff format --check .
+
+      - name: Fast tests (no Docker file)
+        run: |
+          set -euo pipefail
+          timeout 900 uv run --frozen pytest -q -p no:cacheprovider --ignore=tests/test_repair_runtime.py
+
+      - name: Build the trusted toolbox image
+        run: |
+          set -euo pipefail
+          docker build -t feedback-loop-toolbox:v1 harness/toolbox
+          docker image inspect feedback-loop-toolbox:v1 --format '{{.Id}}'
+
+      - name: Sandbox tests in Docker (must not skip)
+        run: |
+          set -euo pipefail
+          timeout 900 uv run --frozen pytest -q -rs -p no:cacheprovider tests/test_repair_runtime.py | tee "$RUNNER_TEMP/repair-runtime.log"
+          if grep -qi "skipped" "$RUNNER_TEMP/repair-runtime.log"; then
+            echo "sandbox tests skipped: image or Docker missing" >&2
+            exit 1
+          fi
+
+      - name: Tests left tracked files unchanged
+        run: git diff --exit-code
