@@ -15,6 +15,11 @@ because it formats raw messages and tracebacks; spans get the exception class an
 sanitised message. The unhandled-exception traceback uvicorn would log is swallowed
 after the 500 is sent, replaced by one log line of IDs and counts.
 
+Durable hand-off: with a `sink`, every response message is held in memory until the
+sink has returned for this turn's sanitised record, then released unchanged. If the
+sink raises, the client gets a plain 503 instead of the held reply, so no reply is
+completed without its turn being stored (lost-before-ack, not lost-after-ack).
+
 Span names are fixed: `agent.turn`, `llm.messages.create`, and a tool name only when it
 is one of the starter's four tools, otherwise `tool.unknown`.
 """
@@ -178,11 +183,12 @@ def _json_body(raw: bytes) -> dict:
 class TracedChat:
     """ASGI wrapper: one sanitised AGENT trace per POST /chat, everything else untouched."""
 
-    def __init__(self, app, tracer, *, provider_label: str, artifact_path=None):
+    def __init__(self, app, tracer, *, provider_label: str, artifact_path=None, sink=None):
         self.app = app
         self.tracer = tracer
         self.provider_label = provider_label
         self.artifact_path = artifact_path
+        self.sink = sink  # sink(record, scope), called before the response is released
 
     async def __call__(self, scope, receive, send):
         if not (scope["type"] == "http" and scope["path"] == "/chat" and scope["method"] == "POST"):
@@ -198,6 +204,7 @@ class TracedChat:
 
         request_body = bytearray()
         response = {"status": None, "body": bytearray()}
+        held = []  # with a sink, response messages wait here until the sink has returned
 
         async def receive_copy():
             message = await receive()
@@ -210,7 +217,10 @@ class TracedChat:
                 response["status"] = message["status"]
             elif message["type"] == "http.response.body":
                 response["body"].extend(message.get("body", b""))
-            await send(message)
+            if self.sink is not None:
+                held.append(message)
+            else:
+                await send(message)
 
         turn = _Turn(traffic_class, time.time_ns())
         token = _current.set(turn)
@@ -221,16 +231,21 @@ class TracedChat:
             error = exc
             if response["status"] is None:
                 response["status"] = 500
-                await _send_plain(send, 500, b"Internal Server Error")
+                await _send_plain(send_copy, 500, b"Internal Server Error")
         finally:
             _current.reset(token)
             turn.end_ns = time.time_ns()
         try:
-            await run_in_threadpool(self._finish, turn, bytes(request_body), response, error)
-        except Exception as exc:  # telemetry must never fail the request or log content
+            await run_in_threadpool(self._finish, turn, bytes(request_body), response, error, scope)
+        except Exception as exc:  # telemetry never logs content
             log.error("trace capture failed error_class=%s", type(exc).__name__)
+            if self.sink is not None:  # not stored, so the reply is never completed
+                await _send_plain(send, 503, b"turn capture unavailable")
+                return
+        for message in held:
+            await send(message)
 
-    def _finish(self, turn: _Turn, request_body: bytes, response: dict, error):
+    def _finish(self, turn: _Turn, request_body: bytes, response: dict, error, scope=None):
         started = time.perf_counter()
         request = _json_body(request_body)
         reply_body = _json_body(bytes(response["body"]))
@@ -256,7 +271,7 @@ class TracedChat:
             turn, safe, session_id, turn_id, response["status"], error, capture_ms
         )
         calls = [_call_summary(c) for c in turn.calls]
-        if self.artifact_path is not None:
+        if self.artifact_path is not None or self.sink is not None:
             record = {
                 "turn_id": turn_id,
                 "trace_id": trace_id,
@@ -272,8 +287,11 @@ class TracedChat:
                 "calls": calls,
                 "payload": safe.payload,
             }
-            with open(self.artifact_path, "a") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if self.artifact_path is not None:
+                with open(self.artifact_path, "a") as f:
+                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if self.sink is not None:
+                self.sink(record, scope)
         log.info(
             "turn traced turn_id=%s trace_id=%s traffic_class=%s http_status=%s privacy=%s "
             "llm_calls=%d tool_calls=%d error_class=%s capture_ms=%.1f",
@@ -410,7 +428,9 @@ async def _send_plain(send, status: int, body: bytes):
     await send({"type": "http.response.body", "body": body})
 
 
-def instrument(tracer_provider, *, provider_label: str, artifact_path=None) -> TracedChat:
+def instrument(
+    tracer_provider, *, provider_label: str, artifact_path=None, sink=None
+) -> TracedChat:
     """Wrap the starter's client and tool executor in place and return the traced app.
 
     Call after `agent.loop.client` is the client to use. Already-wrapped callables are
@@ -433,4 +453,5 @@ def instrument(tracer_provider, *, provider_label: str, artifact_path=None) -> T
         tracer_provider.get_tracer(__name__),
         provider_label=provider_label,
         artifact_path=artifact_path,
+        sink=sink,
     )
