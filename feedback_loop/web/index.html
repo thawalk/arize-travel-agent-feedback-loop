@@ -12,7 +12,8 @@
   <header>
     <div>
       <h1>Feedback loop workbench</h1>
-      <p class="sub">Read-only staff view of one SQLite store. Nothing here changes state.</p>
+      <p class="sub">Read-only staff view of one SQLite store. Only the demo turn box, when the
+        chat service is integrated, sends a message to <code>/chat/async</code>.</p>
     </div>
     <div class="head-meta">
       <span id="source" class="badge">loading</span>
@@ -38,6 +39,14 @@
     <section id="progress">
       <h2>Turn progress</h2>
       <div id="progress-status" class="banner"></div>
+      <form id="chat-form" hidden>
+        <label for="chat-message">Demo turn</label>
+        <input id="chat-message" name="message" maxlength="2000" required
+               placeholder="Ask the travel agent">
+        <button type="submit">Send via /chat/async</button>
+      </form>
+      <p id="chat-reply" class="reply" hidden></p>
+      <dl id="turn-links" class="facts" hidden></dl>
       <form id="progress-form">
         <label for="turn-id">Turn ID</label>
         <input id="turn-id" name="turn" placeholder="00000000-0000-0000-0000-000000000000"

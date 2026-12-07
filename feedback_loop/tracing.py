@@ -124,6 +124,19 @@ class _Turn:
     end_ns: int = 0
     calls: list = field(default_factory=list)  # LLM and TOOL call records, in order
     messages: list | None = None  # the original list object, read once at the end
+    progress: object = None  # progress(event, tool=None) from feedback_loop.progress, or None
+
+
+def _notify(turn: _Turn, event: str, tool=None) -> None:
+    """Progress never changes or fails a turn. Tool names outside the starter's are `unknown`."""
+    if turn.progress is None:
+        return
+    try:
+        turn.progress(
+            event, None if tool is None else tool if tool in TOOL_FUNCTIONS else "unknown"
+        )
+    except Exception:  # constant text: exception class names are code-controlled free text
+        log.warning("progress hook failed")
 
 
 def _plain(value):
@@ -169,6 +182,7 @@ def _wrap_create(create):
         }
         turn.messages = messages
         turn.calls.append(call)
+        _notify(turn, "llm_call_started")
         try:
             response = create(*args, **kwargs)
         except Exception as exc:
@@ -199,6 +213,7 @@ def _wrap_tool(execute_tool):
             return execute_tool(name, tool_input)
         call = {"kind": "TOOL", "start_ns": time.time_ns(), "name": name}
         turn.calls.append(call)
+        _notify(turn, "tool_call_started", name)
         try:
             result = execute_tool(name, tool_input)
         except Exception as exc:
@@ -207,6 +222,7 @@ def _wrap_tool(execute_tool):
             raise
         finally:
             call["end_ns"] = time.time_ns()
+            _notify(turn, "tool_call_finished", name)
         call["tool_error"] = isinstance(result, dict) and "error" in result
         call.update(_outcome(call, result))
         return result
@@ -337,7 +353,9 @@ class TracedChat:
             else:
                 await send(message)
 
-        turn = _Turn(traffic_class, time.time_ns())
+        # Only feedback_loop.progress sets these scope keys; HTTP clients cannot.
+        turn = _Turn(traffic_class, time.time_ns(), progress=scope.get("feedback_loop.progress"))
+        _notify(turn, "received")
         token = _current.set(turn)
         error = None
         try:
@@ -385,7 +403,7 @@ class TracedChat:
         session_id = _session_id(
             reply_body.get("conversation_id") or request.get("conversation_id")
         )
-        turn_id = str(uuid.uuid4())
+        turn_id = (scope or {}).get("feedback_loop.turn_id") or str(uuid.uuid4())
         capture_ms = round((time.perf_counter() - started) * 1000, 1)
         trace_id, root_span_id = self._emit(
             turn, safe, session_id, turn_id, response["status"], error, capture_ms, local_audit

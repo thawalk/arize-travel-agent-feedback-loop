@@ -67,3 +67,5 @@ input { font: 12px ui-monospace, Menlo, monospace; padding: 5px 8px; width: min(
   dl { grid-template-columns: 1fr; }
   dt { margin-top: 4px; }
 }
+[hidden] { display: none !important; }
+.reply { white-space: pre-wrap; border-left: 3px solid var(--muted); padding: 6px 10px; }

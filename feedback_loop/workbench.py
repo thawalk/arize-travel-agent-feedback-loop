@@ -25,8 +25,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 VERSION = "ops.state.v1"
 WEB = Path(__file__).resolve().parent / "web"
 PROGRESS_EVENTS = ("received", "llm_call_started", "tool_call_started", "tool_call_finished",
-                   "reply_ready")  # fmt: skip
-EVENT_FIELDS = ("event", "at", "tool")  # anything else an adapter sends is dropped
+                   "reply_ready", "failed", "unknown")  # fmt: skip
+EVENT_FIELDS = ("event", "at", "tool", "reason")  # anything else an adapter sends is dropped
 FINDING_FIELDS = ("rule", "outcome", "entity", "source", "detail")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
@@ -261,6 +261,7 @@ def snapshot(db_path: Path, source: str) -> dict:
         "generated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         # Trusted CI is not integrated, so its results are always absent.
         "unavailable": unavailable + ["ci_runs"],
+        "turns": turns,
         "incidents": incidents,
         "jobs": jobs,
         "outbox": outbox,
@@ -322,18 +323,23 @@ def make_router(
         if progress is None:
             raise HTTPException(501, "Progress events are not integrated: the core service has "
                                 "not supplied a progress adapter.")  # fmt: skip
-        if not UUID.fullmatch(turn_id):
-            raise HTTPException(422, "turn_id must be a lowercase UUID.")
-
-        async def stream():
-            yield f"event: source\ndata: {json.dumps({'label': progress_label})}\n\n"
-            async for e in progress(turn_id):
-                if e.get("event") not in PROGRESS_EVENTS:
-                    continue  # an unknown name is dropped, not rendered as a step
-                data = {k: e[k] for k in EVENT_FIELDS if k in e}
-                yield f"event: {e['event']}\ndata: {json.dumps(data)}\n\n"
-            yield "event: end\ndata: {}\n\n"
-
-        return StreamingResponse(stream(), media_type="text/event-stream", headers=headers)
+        return progress_stream(progress, turn_id, progress_label)
 
     return router
+
+
+def progress_stream(progress: ProgressAdapter, turn_id: str, label: str) -> StreamingResponse:
+    if not UUID.fullmatch(turn_id):
+        raise HTTPException(422, "turn_id must be a lowercase UUID.")
+
+    async def stream():
+        yield f"event: source\ndata: {json.dumps({'label': label})}\n\n"
+        async for e in progress(turn_id):
+            if e.get("event") not in PROGRESS_EVENTS:
+                continue  # an unknown name is dropped, not rendered as a step
+            data = {k: e[k] for k in EVENT_FIELDS if k in e}
+            yield f"event: {e['event']}\ndata: {json.dumps(data)}\n\n"
+        yield "event: end\ndata: {}\n\n"
+
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    return StreamingResponse(stream(), media_type="text/event-stream", headers=headers)
