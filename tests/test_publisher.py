@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 
 import grade_candidate
 import publish_candidate
@@ -55,6 +56,35 @@ def repo(tmp_path):
     git(root, "add", "-A")
     git(root, "commit", "-qm", "candidate")
     return root, base, git(root, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def merged(repo):
+    """Main moved on after the old repair tip, so the refreshed candidate merges main into it.
+    Returns (root, current main, old repair tip, merge candidate with main as second parent)."""
+    root, base, old_tip = repo
+    git(root, "checkout", "-q", "-b", "next-main", base)
+    (root / "docs").mkdir(exist_ok=True)
+    (root / "docs" / "main-moved.md").write_text("trusted infrastructure change\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "main moves")
+    main = git(root, "rev-parse", "HEAD")
+    git(root, "checkout", "-q", old_tip)
+    git(root, "merge", "-q", "--no-ff", "--no-edit", main)
+    return root, main, old_tip, git(root, "rev-parse", "HEAD")
+
+
+def bot_pr(sha, **over):
+    repo = {"full_name": "o/r"}
+    return {"html_url": "https://example.test/pr/3", "state": "open", "draft": True,
+            "user": {"login": "github-actions[bot]"}, "body": "**NOT ACCEPTED**",
+            "base": {"ref": "main", "repo": repo},
+            "head": {"ref": "repair/I-0001", "sha": sha, "repo": repo}, **over}  # fmt: skip
+
+
+def green_body(cand):
+    """The marker lines the workflow's passing report step writes."""
+    return f"Automated repair candidate.\n\ncandidate: {cand}\nfingerprint: {FP}\n"
 
 
 def verdict(root, base, target="G16", target_passes=3, **over):
@@ -184,14 +214,182 @@ def test_resume_dedup_and_unexpected_branch(repo):
     assert publish(gh, root, base, cand)["status"] == "dispatched"
     assert [c[0] for c in gh.calls] == ["dispatch"]  # resumed, no second push
 
-    pr = {"body": f"fingerprint: {FP}", "html_url": "https://example.test/pr/1"}
-    gh = FakeGitHub(base, prs=[pr])
+    pr = bot_pr(cand, body=green_body(cand))
+    gh = FakeGitHub(base, branch=cand, prs=[pr])
     assert publish(gh, root, base, cand) == {"status": "deduplicated", "pr_url": pr["html_url"]}
+    assert gh.calls == []  # unchanged candidate: no push and no second dispatch
+
+    gh = FakeGitHub(base, branch=cand, prs=[{**bot_pr(cand), "user": {"login": "someone"},
+                                             "body": f"fingerprint: {FP}"}])  # fmt: skip
+    assert publish(gh, root, base, cand)["status"] == "needs_human"
     assert gh.calls == []
 
     gh = FakeGitHub(base, branch="e" * 40)
     assert publish(gh, root, base, cand)["reasons"] == ["branch_at_unexpected_sha"]
     assert gh.calls == []
+
+
+def test_merge_candidate_binds_current_main_as_a_direct_parent_and_the_exact_tree(merged, tmp_path):
+    root, main, old_tip, cand = merged
+    assert git(root, "rev-parse", f"{cand}^2") == main  # main is the SECOND parent here
+    assert publisher.candidate_matches(root, main, cand, PATCH) == []
+
+    tree = f"{cand}^{{tree}}"
+    later_main = git(root, "commit-tree", "-p", main, "-m", "main moves again", f"{main}^{{tree}}")
+    octopus = git(root, "commit-tree", "-p", old_tip, "-p", main, "-p", later_main, "-m", "o", tree)
+    rootless = git(root, "commit-tree", "-m", "root", tree)
+    git(root, "checkout", "-q", old_tip)
+    git(root, "merge", "-q", "--no-ff", "--no-commit", main)
+    (root / "data" / "hotels.json").write_text("[]")  # CONTROL: protected change in the merge
+    git(root, "commit", "-qam", "merge plus smuggle")
+    smuggled = git(root, "rev-parse", "HEAD")
+    assert publisher.candidate_matches(root, main, smuggled, PATCH) == [
+        "candidate_tree_differs_from_patch"
+    ]
+    for base_sha, sha in ((later_main, cand), (main, octopus), (main, rootless)):
+        assert publisher.candidate_matches(root, base_sha, sha, PATCH) == [
+            "candidate_parent_is_not_base"
+        ]
+
+    # The trusted workflow's own bind step agrees, on the same DAG.
+    yaml = pytest.importorskip("yaml")
+    steps = {s["name"]: s for s in yaml.safe_load(WORKFLOW.read_text())["jobs"]["grade"]["steps"]}
+    bind = steps["Bind the candidate identity and derive the patch"]["run"]
+    (tmp_path / "candidate").symlink_to(root)
+
+    def bind_ok(base_sha, sha):
+        git(root, "checkout", "-q", sha)
+        env = {"CANDIDATE_SHA": sha, "BASE_SHA": base_sha, "RUNNER_TEMP": str(tmp_path),
+               "PATH": os.environ["PATH"]}  # fmt: skip
+        return subprocess.run(["bash", "-c", bind], cwd=tmp_path, env=env).returncode == 0
+
+    assert bind_ok(main, cand)
+    assert not any(
+        bind_ok(b, c) for b, c in ((later_main, cand), (main, octopus), (main, rootless))
+    )
+
+
+def test_existing_branch_fast_forwards_once_only_from_a_proven_ancestor(merged):
+    root, main, old_tip, cand = merged
+    v = verdict(root, main)
+    pr = bot_pr(old_tip)  # the BLOCKED report-only draft still at the old head
+    gh = FakeGitHub(main, branch=old_tip, prs=[pr])
+    gh.runs = [gh.run(1, publisher.run_name("I-0001", NONCE))]
+    assert publish(gh, root, main, cand, v=v)["status"] == "dispatched"
+    assert [c[:3] for c in gh.calls[:1]] == [("push", "repair/I-0001", cand)]
+    assert [c[0] for c in gh.calls] == ["push", "dispatch"]
+
+    pr["head"]["sha"] = cand  # GitHub moved the still-BLOCKED PR with the branch
+    gh.calls = []
+    assert publish(gh, root, main, cand, v=v)["status"] == "dispatched"
+    assert [c[0] for c in gh.calls] == ["dispatch"]  # no green markers yet: resume, no push
+
+    pr["body"] = green_body(cand)  # the green workflow refreshed it
+    gh.calls = []
+    assert publish(gh, root, main, cand, v=v)["status"] == "deduplicated"
+    assert gh.calls == []  # unchanged, green candidate is never graded twice
+
+    pr["body"] = f"x fingerprint: {FP}\nx candidate: {cand}"  # substrings are not lines
+    assert publish(gh, root, main, cand, v=v)["status"] == "dispatched"
+
+    unrelated = git(root, "commit-tree", "-m", "unrelated", f"{main}^{{tree}}")
+    gh = FakeGitHub(main, branch=unrelated, prs=[bot_pr(unrelated)])
+    assert publish(gh, root, main, cand, v=v)["reasons"] == ["branch_at_unexpected_sha"]
+    assert gh.calls == []
+
+
+def test_failed_dispatch_after_fast_forward_resumes_instead_of_deduplicating(merged):
+    """Reviewer counterexample: the push moves the BLOCKED draft to the candidate, the
+    dispatch fails, and the rerun must resume the dispatch rather than report a dedup."""
+    root, main, old_tip, cand = merged
+    v = verdict(root, main)
+    pr = bot_pr(old_tip, title="[BLOCKED] Repair I-0001 proposal", body="NOT ACCEPTED")
+    gh = FakeGitHub(main, branch=old_tip, prs=[pr], ack=(500, None))
+    first = publish(gh, root, main, cand, v=v)
+    assert (first["status"], first["reasons"]) == ("failed", ["dispatch_rejected:500"])
+    assert [c[0] for c in gh.calls] == ["push", "dispatch"]
+    pr["head"]["sha"] = cand
+    gh.calls, gh.ack = [], (204, None)
+    gh.runs = [gh.run(1, publisher.run_name("I-0001", NONCE))]
+    assert publish(gh, root, main, cand, v=v)["status"] == "dispatched"
+    assert [c[0] for c in gh.calls] == ["dispatch"]
+
+
+FAKE_GH = """
+import json, os, sys
+path = os.environ["FAKE_GH_STATE"]
+s = json.load(open(path))
+a = sys.argv[1:]
+s["calls"].append(a)
+out = {}
+if a[:2] == ["pr", "create"]:
+    val = lambda k: a[a.index(k) + 1]
+    repo = {"full_name": os.environ["GITHUB_REPOSITORY"]}
+    s["prs"].append({"number": 4, "state": "open", "draft": "--draft" in a,
+                     "user": {"login": "github-actions[bot]"}, "title": val("--title"),
+                     "body": val("--body"), "base": {"ref": val("--base"), "repo": repo},
+                     "head": {"ref": val("--head"), "sha": s["branch"], "repo": repo}})
+    out = "https://github.com/o/r/pull/4"
+elif "PATCH" in a:
+    fields = dict(a[i + 1].split("=", 1) for i, x in enumerate(a) if x == "-f")
+    if not s.get("ignore_edits"):
+        s["prs"][0].update(fields)
+elif "/git/ref/heads/" in a[1]:
+    out = {"object": {"sha": s["branch"]}}
+elif "/pulls?" in a[1]:
+    out = s["prs"]
+json.dump(s, open(path, "w"))
+print(out if isinstance(out, str) else json.dumps(out))
+"""
+
+
+@pytest.mark.parametrize("prs, state, ok", [
+    ([bot_pr("c" * 40, number=3, title="[BLOCKED] Repair I-0001 proposal")], {}, True),
+    ([], {}, True),
+    ([bot_pr("c" * 40, number=3, user={"login": "someone"})], {}, False),
+    ([bot_pr("c" * 40, number=3, draft=False)], {}, False),
+    ([bot_pr("e" * 40, number=3)], {}, False),
+    ([bot_pr("c" * 40, number=3)], {"ignore_edits": True}, False),  # readback must match
+    ([bot_pr("c" * 40, number=3)], {"gate": "error"}, False),
+])  # fmt: skip
+def test_passing_grade_refreshes_only_the_exact_bot_draft_and_reads_it_back(
+    tmp_path, prs, state, ok
+):
+    yaml = pytest.importorskip("yaml")
+    report = yaml.safe_load(WORKFLOW.read_text())["jobs"]["report"]
+    (step,) = [s for s in report["steps"] if "pr create" in s.get("run", "")]
+    assert step["if"] == (
+        "needs.grade.outputs.unit == 'success' && needs.grade.outputs.gate == 'success'"
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "gh").write_text(f"#!{sys.executable}\n{FAKE_GH}")
+    (bindir / "gh").chmod(0o755)
+    st = tmp_path / "state.json"
+    st.write_text(json.dumps({"prs": prs, "calls": [], "branch": "c" * 40, **state}))
+    run_url = "https://github.com/o/r/actions/runs/99"
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}", "FAKE_GH_STATE": str(st),
+           "UNIT": "success", "GATE": state.get("gate", "success"), "INCIDENT_ID": "I-0001",
+           "FINGERPRINT": FP, "CANDIDATE_SHA": "c" * 40, "BASE_SHA": "b" * 40,
+           "VERDICT_SHA256": "d" * 64, "RUN_URL": run_url, "GITHUB_REPOSITORY": "o/r",
+           "GITHUB_REPOSITORY_OWNER": "o"}  # fmt: skip
+    code = subprocess.run(["bash", "-c", step["run"]], env=env).returncode
+    after = json.loads(st.read_text())
+    writes = [c for c in after["calls"] if c[:2] == ["pr", "create"] or "PATCH" in c]
+    assert (code == 0) is ok
+    for forbidden in ("ready", "merge", "review", "close"):
+        assert not any(forbidden in c for c in after["calls"])
+    if not ok:
+        assert writes == [] or state.get("ignore_edits")
+        return
+    assert len(writes) == 1 and (prs == []) == ("--draft" in writes[0])
+    (pr,) = after["prs"]
+    assert pr["title"] == "Repair I-0001" and pr["draft"] is True
+    body = pr["body"]
+    for needed in (run_url, "b" * 40, "c" * 40, f"fingerprint: {FP}", "not the CI verdict"):
+        assert needed in body
+    assert {f"fingerprint: {FP}", f"candidate: {'c' * 40}"} <= set(body.splitlines())
+    assert "NOT ACCEPTED" not in body and "G8" not in body and "G12" not in body
 
 
 def test_stale_or_unsealed_verdicts_never_reach_github(repo):

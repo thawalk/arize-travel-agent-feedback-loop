@@ -7,7 +7,7 @@ import zipfile
 
 import pytest
 import report_repair_proposal as rrp
-from test_publisher import PATCH, git, repo  # noqa: F401  (fixture)
+from test_publisher import PATCH, git, merged, repo  # noqa: F401  (fixtures)
 
 from feedback_loop import candidate_grade as cg
 
@@ -97,6 +97,19 @@ def test_candidate_must_be_the_graded_patch_on_the_graded_base(repo):  # noqa: F
     other = git(root, "rev-parse", "HEAD")
     reasons = rrp.candidate_reasons(root, verdict(base_sha=cand), other)
     assert "candidate_patch_differs" in reasons and "path_not_allowed:agent/prompt.py" in reasons
+
+
+def test_merge_candidate_with_the_graded_base_as_second_parent_is_reportable(merged):  # noqa: F811
+    root, main, old_tip, cand = merged
+    graded = subprocess.run(["git", "-C", str(root), "diff", "--binary", "--full-index", main,
+                             cand], capture_output=True, check=True).stdout  # fmt: skip
+    assert rrp.candidate_reasons(root, verdict(main, patch_sha256=cg.sha256(graded)), cand) == []
+    assert rrp.candidate_reasons(root, verdict(old_tip), cand) != []  # diff would not be the patch
+    octopus = git(root, "commit-tree", "-p", old_tip, "-p", main, "-p", cand, "-m", "o",
+                  f"{cand}^{{tree}}")  # fmt: skip
+    assert rrp.candidate_reasons(root, verdict(main), octopus) == [
+        "candidate_parent_is_not_graded_base"
+    ]
 
 
 CAND, PULLS = "c" * 40, f"repos/{rrp.REPO}/pulls?state=open&head=thawalk:repair/I-0001&per_page=100"

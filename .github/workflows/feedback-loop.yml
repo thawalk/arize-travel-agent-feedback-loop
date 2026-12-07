@@ -78,8 +78,12 @@ jobs:
       - name: Bind the candidate identity and derive the patch
         run: |
           set -euo pipefail
-          [[ "$(git -C candidate rev-parse HEAD)" == "$CANDIDATE_SHA" ]]
-          [[ "$(git -C candidate rev-parse HEAD^)" == "$BASE_SHA" ]]
+          # Pinned main must be a direct parent: one commit on main, or a normal two-parent
+          # merge of main into the existing repair branch. Root and octopus commits fail.
+          read -ra commit <<< "$(git -C candidate rev-list --parents -n 1 HEAD)"
+          [[ "${commit[0]}" == "$CANDIDATE_SHA" ]] || exit 1
+          (( ${#commit[@]} == 2 || ${#commit[@]} == 3 )) || exit 1
+          [[ "${commit[1]}" == "$BASE_SHA" || "${commit[2]:-}" == "$BASE_SHA" ]] || exit 1
           git -C candidate diff --binary --full-index "$BASE_SHA" "$CANDIDATE_SHA" > "$RUNNER_TEMP/candidate.patch"
 
       - name: Set up Python
@@ -156,18 +160,45 @@ jobs:
               -f target_url="$RUN_URL" -f description="trusted main grader"
           done
 
-      - name: Open the draft PR as github-actions[bot]
+      # A fresh PR is opened as a draft. An existing one is refreshed only if it is this repo's
+      # open bot draft of this exact candidate into main, then read back. Anything else on the
+      # branch is left for a human. Metadata reaches gh as arguments, never re-parsed by shell.
+      - name: Open or refresh the draft PR as github-actions[bot]
         if: needs.grade.outputs.unit == 'success' && needs.grade.outputs.gate == 'success'
         run: |
           set -euo pipefail
-          [[ "$INCIDENT_ID" =~ ^I-[0-9]{4}$ ]]
-          [[ "$FINGERPRINT" =~ ^[0-9a-f]{64}$ ]]
+          # Explicit exits: bash before 4.1 ignores a failing [[ ]] under set -e.
+          [[ "$UNIT" == success && "$GATE" == success ]] || exit 1
+          [[ "$INCIDENT_ID" =~ ^I-[0-9]{4}$ ]] || exit 1
+          [[ "$FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           head="repair/$INCIDENT_ID"
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$head" --jq .object.sha)" == "$CANDIDATE_SHA" ]]
-          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$head" --state open --json number --jq length)
-          if [[ "$open" == "0" ]]; then
-            body=$(printf 'Automated repair candidate for %s.\n\nfingerprint: %s\ncandidate: %s\nverdict: %s\ngrader run: %s\n\nHeld-out details are staff artifacts on the run. Human review required.\n' \
-              "$INCIDENT_ID" "$FINGERPRINT" "$CANDIDATE_SHA" "$VERDICT_SHA256" "$RUN_URL")
-            gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$head" \
-              --title "Repair $INCIDENT_ID" --body "$body"
-          fi
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$head" | jq -r .object.sha)" == "$CANDIDATE_SHA" ]] || exit 1
+          title="Repair $INCIDENT_ID"
+          body=$(printf 'Automated repair candidate for %s. Trusted CI on main graded it: feedback-loop/unit success, feedback-loop/v1-gate success.\n\ngrader run: %s\nbase (main at grade time): %s\ncandidate: %s\npublisher local verdict sha256 (dispatch input, not the CI verdict): %s\nfingerprint: %s\n\nHeld-out details are staff artifacts on the run. Human review required.\n' \
+            "$INCIDENT_ID" "$RUN_URL" "$BASE_SHA" "$CANDIDATE_SHA" "$VERDICT_SHA256" "$FINGERPRINT")
+          ours='.state == "open" and .draft == true and .user.login == "github-actions[bot]"
+            and .base.ref == "main" and .base.repo.full_name == $repo and .head.ref == $head
+            and .head.repo.full_name == $repo and .head.sha == $sha'
+          check() {
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg head "$head" --arg sha "$CANDIDATE_SHA" \
+              --arg title "$title" --arg body "$body" "$1" > /dev/null
+          }
+          prs() { gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$head&per_page=100"; }
+          open=$(prs)
+          case "$(jq length <<< "$open")" in
+            0) gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$head" \
+                 --title "$title" --body "$body" ;;
+            1) number=$(jq -r '.[0].number' <<< "$open")
+               [[ "$number" =~ ^[0-9]+$ ]] || exit 1
+               if ! check ".[0] | $ours" <<< "$open"; then
+                 echo "::error::open PR on $head is not the bot draft of this candidate, needs a human"
+                 exit 1
+               fi
+               gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" \
+                 -f title="$title" -f body="$body" > /dev/null ;;
+            *) echo "::error::several open PRs on $head, needs a human"; exit 1 ;;
+          esac
+          prs | check "length == 1 and (.[0] | ($ours) and .title == \$title
+            and (.body | gsub(\"\\r\"; \"\")) == \$body)"

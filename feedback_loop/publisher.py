@@ -4,12 +4,19 @@ The publisher acts only on a sealed ACCEPT verdict that matches the exact candid
 commit, the current trusted harness and the pinned main SHA, so a stale verdict never
 publishes. It then resolves GitHub state before writing anything:
 
-| GitHub state                                   | Action                                  |
-|------------------------------------------------|-----------------------------------------|
-| An open PR whose body has the same fingerprint | Deduplicated: link it, publish nothing  |
-| Branch `repair/<id>` at the candidate SHA      | Resume: dispatch the workflow again     |
-| Branch at any other SHA                        | needs_human, nothing written            |
-| Neither                                        | Push the branch, then dispatch          |
+| GitHub state                                         | Action                                 |
+|------------------------------------------------------|----------------------------------------|
+| An open PR on the branch or with the fingerprint     |                                        |
+|   that is not this repo's bot draft into main        | needs_human, nothing written           |
+|   ours, at the candidate SHA, with green CI markers  | Deduplicated: link it, publish nothing |
+| Branch `repair/<id>` at the candidate SHA            | Resume: dispatch the workflow again    |
+| Branch at a proven ancestor of the candidate         | Normal push (fast-forward), dispatch   |
+| Branch at any other SHA                              | needs_human, nothing written           |
+| Neither                                              | Push the branch, then dispatch         |
+
+The candidate is one commit on pinned main, or a normal two-parent merge of pinned main into
+the existing repair branch, so a refreshed candidate never needs a force push. Either way its
+whole tree must equal pinned main plus the verdict's patch.
 
 The workflow is always dispatched on `ref=main`, so the YAML that runs is protected
 main's. Candidate identity travels only as validated inputs. The workflow, not this
@@ -53,6 +60,7 @@ DISPATCH_INPUTS = ("incident_id", "candidate_sha", "base_sha", "patch_sha256", "
 _NONCE = re.compile(r"[0-9a-f]{16}")
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _SHA1 = re.compile(r"[0-9a-f]{40}")
+BOT = "github-actions[bot]"
 
 
 def run_name(incident_id: str, nonce: str) -> str:
@@ -65,11 +73,19 @@ def branch_for(incident_id: str) -> str:
     return f"repair/{incident_id}"
 
 
+def base_is_direct_parent(root: Path, base_sha: str, candidate_sha: str) -> bool:
+    """Base is a parent of a one-parent commit, or either parent of a two-parent merge.
+    Root commits, octopus merges and older ancestors never count."""
+    line = subprocess.run(["git", "-C", str(root), "rev-list", "--parents", "-n", "1",
+                           candidate_sha, "--"],
+                          capture_output=True, text=True, check=False)  # fmt: skip
+    parents = line.stdout.split()[1:] if line.returncode == 0 else []
+    return len(parents) in (1, 2) and base_sha in parents
+
+
 def candidate_matches(root: Path, base_sha: str, candidate_sha: str, patch: bytes) -> list[str]:
-    """The candidate commit must be one commit on base whose tree equals base + patch."""
-    parent = subprocess.run(["git", "-C", str(root), "rev-parse", f"{candidate_sha}^"],
-                            capture_output=True, text=True, check=False)  # fmt: skip
-    if parent.returncode != 0 or parent.stdout.strip() != base_sha:
+    """Base must be a direct parent of the candidate, whose ENTIRE tree equals base + patch."""
+    if not base_is_direct_parent(root, base_sha, candidate_sha):
         return ["candidate_parent_is_not_base"]
     with tempfile.TemporaryDirectory() as tmp:
         expected, actual = Path(tmp, "expected"), Path(tmp, "actual")
@@ -129,6 +145,24 @@ def preconditions(verdict: dict, *, candidate_sha: str, main_sha: str, patch: by
     if not reasons:
         reasons += candidate_matches(root, main_sha, candidate_sha, patch)
     return reasons
+
+
+def _own_draft(pr: dict, branch: str) -> bool:
+    """This repository's open bot draft from `branch` into main, at whatever head SHA."""
+    base, head = pr.get("base") or {}, pr.get("head") or {}
+    repo = (base.get("repo") or {}).get("full_name")
+    return (pr.get("state") == "open" and pr.get("draft") is True
+            and (pr.get("user") or {}).get("login") == BOT
+            and base.get("ref") == "main" and head.get("ref") == branch
+            and repo is not None and (head.get("repo") or {}).get("full_name") == repo)  # fmt: skip
+
+
+def _is_ancestor(root: Path, old_sha: str, new_sha: str) -> bool:
+    """Proven only by local objects: a missing or malformed old SHA is not an ancestor."""
+    return bool(_SHA1.fullmatch(old_sha)) and subprocess.run(
+        ["git", "-C", str(root), "merge-base", "--is-ancestor", old_sha, new_sha],
+        capture_output=True, check=False,
+    ).returncode == 0  # fmt: skip
 
 
 class RunNotVisible(RuntimeError):
@@ -195,13 +229,23 @@ def publish(verdict: dict, gh, *, candidate_sha: str, main_sha: str, patch: byte
         return {"status": "blocked", "reasons": reasons}
     incident = verdict["incident_id"]
     branch = branch_for(incident)
-    for pr in gh.open_prs():
-        if f"fingerprint: {fingerprint}" in (pr.get("body") or ""):
+    for pr in gh.open_prs():  # the report-only BLOCKED body has no fingerprint marker
+        if ((pr.get("head") or {}).get("ref") != branch
+                and f"fingerprint: {fingerprint}" not in (pr.get("body") or "")):  # fmt: skip
+            continue
+        if not _own_draft(pr, branch):
+            return {"status": "needs_human", "reasons": ["pr_not_bot_draft_of_branch"],
+                    "pr_url": pr.get("html_url")}  # fmt: skip
+        # A pushed branch moves a BLOCKED draft's head too, so head equality alone does not
+        # prove CI passed. Only the complete lines the green workflow writes do.
+        lines = set((pr.get("body") or "").splitlines())
+        if pr["head"].get("sha") == candidate_sha and {
+            f"fingerprint: {fingerprint}", f"candidate: {candidate_sha}"} <= lines:  # fmt: skip
             return {"status": "deduplicated", "pr_url": pr.get("html_url")}
     at = gh.branch_sha(branch)
-    if at is not None and at != candidate_sha:
+    if at is not None and at != candidate_sha and not _is_ancestor(root, at, candidate_sha):
         return {"status": "needs_human", "reasons": ["branch_at_unexpected_sha"]}
-    if at is None:
+    if at != candidate_sha:  # new branch or fast-forward, never a force push
         gh.push_branch(branch, candidate_sha)
         if gh.branch_sha(branch) != candidate_sha:
             return {"status": "needs_human", "reasons": ["branch_after_push_unexpected"]}

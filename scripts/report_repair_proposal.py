@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from feedback_loop import candidate_grade as cg  # noqa: E402
+from feedback_loop.publisher import base_is_direct_parent  # noqa: E402
 
 REPO = "thawalk/arize-travel-agent-feedback-loop"
 WORKFLOW_ID = 444541314  # feedback-loop.yml
@@ -133,12 +134,12 @@ def eligibility(verdict: dict, repair: dict, run: dict) -> list[str]:
 
 
 def candidate_reasons(root: Path, body: dict, candidate_sha: str) -> list[str]:
-    """Candidate is one commit on the graded base whose diff is the graded patch, touching
-    only the repair tool file and its regression test. Git objects only, nothing runs."""
+    """The graded base is a direct parent of the candidate (one commit, or either side of a
+    two-parent merge) and the diff from it is the graded patch, touching only the repair tool
+    file and its regression test. Git objects only, nothing runs."""
     git = ["git", "-C", str(root)]
-    parent = subprocess.run([*git, "rev-parse", f"{candidate_sha}^"], capture_output=True,
-                            text=True, check=False).stdout.strip()  # fmt: skip
-    if parent != body["base_sha"]:
+    parent = body["base_sha"]
+    if not base_is_direct_parent(root, parent, candidate_sha):
         return ["candidate_parent_is_not_graded_base"]
     patch = subprocess.run([*git, "diff", "--binary", "--full-index", parent, candidate_sha],
                            capture_output=True, check=False).stdout  # fmt: skip
