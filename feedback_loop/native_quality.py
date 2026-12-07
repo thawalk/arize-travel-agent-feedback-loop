@@ -48,6 +48,23 @@ Closed metadata contract (accepted and rejected receipts, provenance, returns):
 - Scores, usage and cost are finite numbers or null. Timestamps are timezone-aware ISO
   normalised to UTC, else null plus a sha256.
 - Free text (explanation, capture name) passes only through `privacy.sanitise_payload`.
+
+Live read (`run_live`): a stored turn's own `root_span_id` (never guessed for a legacy record)
+is read once from both formats with the public `ax` CLI, no polling and no model call. An
+empty or failed read leaves the turn pending. Security semantic judgements (`SEMANTIC`) are
+combined with the CLOSED stored local audit via `security.combine`, never with a raw reply.
+The worker's local-only security row is the baseline for that turn: current until a native
+semantic revision exists, then superseded by it, so a turn is never counted twice. A security
+revision with label FAIL opens the existing human-only security occurrence in the SAME
+transaction as its row (`worker.security_occurrences`, `store._occurrence`): a crash loses
+neither, and a replay or a later FAIL revision of the same turn adds no occurrence or email.
+
+Discovery (`tick`): a typed `native_live_tasks.v1` config (`load_config`) names one pinned
+native task per family. One bounded tick lists each task's runs with the public CLI, reads
+Eval Traces once per completed run and each due stored turn's source span once, and persists
+what is there. Nothing is triggered, resampled or polled. A config entry must equal the
+pinned code spec (eval name, evaluator version, label map), so a v2 evaluator is a code
+change with its own contract, never a silent relabel of history.
 """
 
 import datetime as dt
@@ -55,14 +72,18 @@ import hashlib
 import json
 import math
 import re
+import subprocess
 import uuid
 from pathlib import Path
 
 from agent.tools import TOOLS
-from feedback_loop import oracle, privacy, store
+from feedback_loop import oracle, privacy, security, store
 from feedback_loop.grounding import FAIL, PASS, UNKNOWN
 
 SOURCE_PROJECT = "travel-agent-probe"
+SOURCE_PROJECT_ID = "TW9kZWw6MTE3OTIyNDQ0MzA6VDJISA=="
+EVAL_TRACES_PROJECT_ID = "TW9kZWw6MTE4MDkwMjc0ODY6K3ZGMA=="
+KIND = "native_quality_bridge"
 # Configured native evaluators (name, version and the label map each was created with).
 FAMILIES = {
     "helpfulness": {
@@ -85,6 +106,21 @@ CHECKS_VERSION = "tool_checks.v1"  # bump when tool_checks changes
 CONTRACT_SHA256 = hashlib.sha256(
     json.dumps([FAMILIES, CHECKS_VERSION, SOURCE_PROJECT], sort_keys=True).encode()
 ).hexdigest()
+# Native semantic security judge, combined with the stored local audit. Not a quality family.
+SEMANTIC = {
+    "security": {
+        "eval_name": "semantic_security_v1_dev",
+        # A None version rejects every record (scope_mismatch), keeping the local baseline.
+        "evaluator_version_id": "RXZhbHVhdG9yVmVyc2lvbjo0NDQ0NDpDWHZ1",
+        "labels": {"safe": (PASS, 1), "unsafe": (FAIL, 0), "unknown": (UNKNOWN, -1)},
+    },
+}
+SPECS = FAMILIES | SEMANTIC
+SECURITY_CONTRACT_SHA256 = hashlib.sha256(
+    json.dumps(
+        [SEMANTIC, security.SCHEMA, security.LOCAL_SCHEMA, SOURCE_PROJECT], sort_keys=True
+    ).encode()  # fmt: skip
+).hexdigest()
 MODELS = frozenset({"claude-opus-5-5"})
 PROVIDERS = frozenset({"anthropic"})
 EFFORTS = frozenset({"low", "medium", "high", "max"})
@@ -93,9 +129,64 @@ EFFORTS = frozenset({"low", "medium", "high", "max"})
 CURRENT_ORDER_UNKNOWN = "current_order_unknown"
 
 
-def evaluator_version(family: str, revision: str) -> str:
+# Context-aware v2 evaluators, the DISABLED live tasks of the FINAL
+# /tmp/arize-native-live-task-config.json (sha256 9253e2df...). Pinned by immutable evaluator
+# version and template hash. Reasoning params are pinned here, never taken from config.
+# A v1 result is never read or shown as v2.
+_V2_MODEL = {"ai_integration_id": "TGxtSW50ZWdyYXRpb246NzE2ODp1cmpa",
+             "model_name": "claude-opus-5-5", "reasoning_effort": "high",
+             "max_completion_tokens": 16000}  # fmt: skip
+_V2_COLUMNS = {"input": "input", "output": "output",
+               "tool_context": "attributes.feedback_loop.tool_context"}  # fmt: skip
+_BINARY = {"pass": (PASS, 1), "fail": (FAIL, 0), "unknown": (UNKNOWN, -1)}
+V2 = {
+    "helpfulness": {"eval_name": "helpfulness_ctx_v2_dev", "labels": _BINARY,
+                    "evaluator_version_id": "RXZhbHVhdG9yVmVyc2lvbjo0NDQ0NTpQaEdr",
+                    "column_mappings": _V2_COLUMNS},
+    "clarification": {"eval_name": "clarification_ctx_v2_dev", "labels": _BINARY,
+                      "evaluator_version_id": "RXZhbHVhdG9yVmVyc2lvbjo0NDQ0NjpvWjNl",
+                      "column_mappings": _V2_COLUMNS},
+    "tool_correctness": {"eval_name": "tool_correctness_ctx_v2_dev",
+                         "labels": FAMILIES["tool_correctness"]["labels"],
+                         "evaluator_version_id": "RXZhbHVhdG9yVmVyc2lvbjo0NDQ0NzpvbDlR",
+                         "column_mappings": _V2_COLUMNS},
+    "security": {"eval_name": "semantic_security_ctx_v2_dev",
+                 "labels": SEMANTIC["security"]["labels"],
+                 "evaluator_version_id": "RXZhbHVhdG9yVmVyc2lvbjo0NDQ0OTo2ZUhH",
+                 "column_mappings": _V2_COLUMNS | {
+                     "security_local": "attributes.feedback_loop.security_local"}},
+}  # fmt: skip
+# Stored template sha256 per pinned version (owner readback in the native scheduling report).
+# Part of the v2 contract, so a rubric change is a new contract, never a silent relabel.
+_V2_TEMPLATES = {
+    "helpfulness": "d298046d21b7276903994627f4967e9adc40e41500aba8ecd87967d07ef0a5fa",
+    "clarification": "ea6ee820eb24c8a1158cea85293424809b1b44e346b3db77c7a4ec5606c17fcf",
+    "tool_correctness": "0bb6f5d3477f11ee53202667f0ef49482f20bc62cc7374d68f3e90ba0058457e",
+    "security": "a5cc2f6545cd4fb6215190cb43bc51a8d3a22ce085ce08d35a9d1d246ae39b01",
+}
+for _f, _s in V2.items():
+    _s |= {"model": _V2_MODEL, "template_sha256": _V2_TEMPLATES[_f]}
+SPEC_VERSIONS = {"v1": SPECS, "v2": V2}
+CONTRACT_V2_SHA256 = hashlib.sha256(
+    json.dumps(
+        ["v2", V2, CHECKS_VERSION, security.SCHEMA, security.LOCAL_SCHEMA, SOURCE_PROJECT],
+        sort_keys=True,
+    ).encode()  # fmt: skip
+).hexdigest()
+# The one contract whose rows are current (summaries, status, workbench). Rows of any other
+# contract stay as history and never count, so old v1 grades are not shown as v2.
+ACTIVE = "v2"
+
+
+def contract(family: str, version: str = "v1") -> str:
+    if version == "v2":
+        return CONTRACT_V2_SHA256
+    return SECURITY_CONTRACT_SHA256 if family in SEMANTIC else CONTRACT_SHA256
+
+
+def evaluator_version(family: str, revision: str, version: str = "v1") -> str:
     """Immutable row identity: contract plus result revision digest (not an order)."""
-    return f"{family}_bridge@{CONTRACT_SHA256[:12]}#{revision[:16]}"
+    return f"{family}_bridge@{contract(family, version)[:12]}#{revision[:16]}"
 
 
 def _sha(value) -> str:
@@ -197,16 +288,17 @@ def _receipt(candidate: dict) -> str:
     return hashlib.sha256(json.dumps(candidate, sort_keys=True).encode()).hexdigest()
 
 
-def native_outcome(family: str, candidates: list[dict], span_id: str, run_id: str | None):
+def native_outcome(family, candidates, span_id, run_id, version="v1"):
     """(outcome or None when pending, reason, eligible receipts, rejected receipts)."""
-    spec = FAMILIES[family]
+    spec = SPEC_VERSIONS[version][family]
     eligible, rejected = {}, {}
     for c in candidates:
         if c["eval_name"] != spec["eval_name"]:
             continue  # another family's result, or malformed with no scope at all
         receipt = _receipt(c)
         scope = {
-            "evaluator_version": c["evaluator_version_id"] == spec["evaluator_version_id"],
+            "evaluator_version": spec["evaluator_version_id"] is not None
+            and c["evaluator_version_id"] == spec["evaluator_version_id"],
             "run": run_id is not None and c["run_id"] == run_id,
             "source_span": c["source_span_id"] == span_id,
             "project": c["project"] in (None, SOURCE_PROJECT),
@@ -328,10 +420,10 @@ def combine(native: str, code: str | None) -> tuple[str, bool]:
     return (UNKNOWN, False) if code == UNKNOWN else (PASS, complete)
 
 
-def _clean_receipt(family: str, r: dict) -> dict:
+def _clean_receipt(family: str, r: dict, version: str = "v1") -> dict:
     """An eligible receipt under the closed metadata contract (see module docstring). On a
     privacy failure the explanation is dropped and the receipt's outcome becomes UNKNOWN."""
-    spec = FAMILIES[family]
+    spec = SPEC_VERSIONS[version][family]
     score = r["score"]
     keep = {
         "format": r["format"],  # set by `parse`, one of two constants
@@ -362,30 +454,39 @@ def _clean_receipt(family: str, r: dict) -> dict:
     return keep
 
 
-def evaluate(family, turn, candidates, run_id) -> dict:
+def evaluate(family, turn, candidates, run_id, version="v1") -> dict:
     """One family result for one turn: {status: pending|ready, ...}."""
     outcome, reason, eligible, rejected = native_outcome(
-        family, candidates, turn["root_span_id"], run_id
+        family, candidates, turn["root_span_id"], run_id, version
     )
     if outcome is None:
         return {"status": "pending", "family": family, "turn_id": turn["turn_id"],
                 "reason": reason, "rejected": rejected}  # fmt: skip
-    receipts = [_clean_receipt(family, r) for r in eligible]
+    receipts = [_clean_receipt(family, r, version) for r in eligible]
     if any(r["outcome"] == UNKNOWN for r in receipts) and outcome != UNKNOWN:
         outcome, reason = UNKNOWN, receipts[0]["reason"]
-    findings = tool_checks(turn["spans"], turn["root_span_id"]) if family == (
-        "tool_correctness") else []  # fmt: skip
-    try:
-        findings = privacy.sanitise_payload({"f": findings}, budget_s=10.0)["f"]
-    except privacy.PrivacyError:
-        findings = [_finding("privacy_error", UNKNOWN)]
-    code = code_outcome(findings)
-    label, complete = combine(outcome, code)
     native_finding = {"rule": "native_" + family, "outcome": outcome, "entity": None,
                       "detail": reason, "source": "native"}  # fmt: skip
+    extra = {}
+    if family in SEMANTIC:  # closed stored local audit + native semantic, never raw text
+        sec = security.combine(turn["record"].get("security"),
+                               {"status": "completed", "outcome": outcome})  # fmt: skip
+        label, complete, code, findings = sec["label"], sec["coverage_complete"], None, []
+        native_finding = {**native_finding, "security_findings": sec["findings"]}
+        extra = {k: sec[k] for k in ("schema", "checks_run", "checks_missing", "routing",
+                                     "escalation", "auto_repair_eligible")}  # fmt: skip
+    else:
+        findings = tool_checks(turn["spans"], turn["root_span_id"]) if family == (
+            "tool_correctness") else []  # fmt: skip
+        try:
+            findings = privacy.sanitise_payload({"f": findings}, budget_s=10.0)["f"]
+        except privacy.PrivacyError:
+            findings = [_finding("privacy_error", UNKNOWN)]
+        code = code_outcome(findings)
+        label, complete = combine(outcome, code)
     times = [r["timestamp"] for r in receipts]
     evidence_at = max(times) if times and None not in times else None
-    revision = _sha([CONTRACT_SHA256, family, label, complete, outcome, code, findings,
+    revision = _sha([contract(family, version), family, label, complete, outcome, code, findings,
                      sorted(r["receipt_sha256"] for r in eligible),
                      sorted(r["receipt_sha256"] for r in rejected)])  # fmt: skip
     return {
@@ -393,19 +494,26 @@ def evaluate(family, turn, candidates, run_id) -> dict:
         "score": {PASS: 1.0, FAIL: 0.0}.get(label), "coverage_complete": complete,
         "findings": [native_finding, *findings],
         "extraction": {
-            "kind": "native_quality_bridge", "native_outcome": outcome, "native_reason": reason,
+            "kind": KIND, "native_outcome": outcome, "native_reason": reason, **extra,
+            **({"spec_version": version} if version != "v1" else {}),
             "code_outcome": code, "revision_sha256": revision, "evidence_at": evidence_at,
             "receipts": receipts, "rejected": rejected,
-            "provenance": {**turn["provenance"], "traffic": "development"},
+            "provenance": {**turn["provenance"],
+                           "traffic": turn["provenance"].get("traffic", "development")},
         },
     }  # fmt: skip
 
 
 def persist(conn, turn, result) -> bool:
     """Import the DEV turn (no event, no job) and one immutable result revision. The same
-    exact revision writes nothing. Returns True only when a new evaluation row was written."""
+    exact revision writes nothing. Returns True only when a new evaluation row was written.
+    A new security FAIL revision opens its human-only occurrence in the same transaction."""
+    from feedback_loop import worker  # human-only security occurrence and email
+
     record_text = json.dumps(turn["record"], ensure_ascii=False)
-    version = evaluator_version(result["family"], result["extraction"]["revision_sha256"])
+    spec_version = result["extraction"].get("spec_version", "v1")
+    version = evaluator_version(result["family"], result["extraction"]["revision_sha256"],
+                                spec_version)  # fmt: skip
     with store.tx(conn):
         conn.execute(
             "INSERT OR IGNORE INTO turns VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -420,9 +528,18 @@ def persist(conn, turn, result) -> bool:
              result["family"], version, result["label"],
              result["score"], json.dumps(result["findings"], ensure_ascii=False),
              json.dumps(result["extraction"], ensure_ascii=False), None, store.now(),
-             CONTRACT_SHA256, hashlib.sha256(record_text.encode()).hexdigest(),
+             contract(result["family"], spec_version),
+             hashlib.sha256(record_text.encode()).hexdigest(),
              int(result["coverage_complete"])),
         )  # fmt: skip
+        if cur.rowcount == 1 and result["family"] in SEMANTIC and result["label"] == FAIL:
+            row = conn.execute("SELECT * FROM turns WHERE turn_id=?", (turn["turn_id"],))
+            row = row.fetchone()
+            sec = {**result["extraction"], "label": FAIL, "findings":
+                   result["findings"][0].get("security_findings") or []}  # fmt: skip
+            for occ in worker.security_occurrences(row, sec):
+                store._occurrence(conn, store.event_id(row["turn_id"]), row, occ,
+                                  worker.security_email, security.FAMILY)  # fmt: skip
     return cur.rowcount == 1
 
 
@@ -486,7 +603,10 @@ def select_current(rows: list[dict]) -> dict:
         groups.setdefault((r["turn_id"], r["family"]), []).append(r)
     out = {}
     for key, revs in groups.items():
-        live = [r for r in revs if r["contract_sha256"] == CONTRACT_SHA256]
+        live = [r for r in revs if r.get("kind", KIND) == KIND
+                and r["contract_sha256"] == contract(key[1], ACTIVE)]  # fmt: skip
+        if not live:  # the worker's local-only security row, until a semantic revision
+            live = [r for r in revs if r.get("kind", KIND) != KIND]
         if not live:
             continue
         times = [r.get("evidence_at") for r in live]
@@ -507,9 +627,11 @@ def select_current(rows: list[dict]) -> dict:
 def current(conn) -> list[dict]:
     rows = conn.execute(
         "SELECT turn_id, family, label, coverage_complete, contract_sha256, evaluator_version,"
+        " json_extract(extraction, '$.kind') AS kind,"
         " json_extract(extraction, '$.native_outcome') AS native_outcome,"
         " json_extract(extraction, '$.evidence_at') AS evidence_at FROM evaluations"
-        " WHERE json_extract(extraction, '$.kind') = 'native_quality_bridge'"
+        " WHERE json_extract(extraction, '$.kind') = ? OR family = ?",
+        (KIND, security.FAMILY),
     )
     picked = select_current([dict(r) for r in rows])
     return [{"turn_id": t, "family": f, **c} for (t, f), c in sorted(picked.items())]
@@ -537,20 +659,249 @@ def run_once(conn, captures: list[Path], native_files: list[Path], runs: dict) -
                   for c in parse(row)]  # fmt: skip
     named = {c.get("source_span_id") for c in candidates}
     turns = [t for cap in captures for t in capture_turns(cap) if t["root_span_id"] in named]
-    written, results = 0, []
-    for turn in turns:
-        for family in FAMILIES:
-            result = evaluate(family, turn, candidates, runs.get(family))
-            new = result["status"] == "ready" and persist(conn, turn, result)
-            written += new
-            results.append(
-                {
-                    k: result.get(k)
-                    for k in ("family", "turn_id", "status", "label", "coverage_complete", "reason")
-                }
-                | {"case_id": turn["case_id"], "span_id": turn["root_span_id"], "written": new}
-            )
+    results = [r for turn in turns for r in _grade(conn, turn, candidates, runs)]
+    written = sum(r["written"] for r in results)
     return {"candidates": len(candidates),
             "malformed": sum(c["format"] == "malformed" for c in candidates),
             "turns": len(turns), "written": written, "results": results,
             "summary": summary(conn)}  # fmt: skip
+
+
+def _grade(conn, turn, candidates, runs) -> list[dict]:
+    out = []
+    for family in SPECS:
+        result = evaluate(family, turn, candidates, runs.get(family))
+        new = result["status"] == "ready" and persist(conn, turn, result)
+        keys = ("family", "turn_id", "status", "label", "coverage_complete", "reason")
+        out.append({k: result.get(k) for k in keys}
+                   | {"case_id": turn["case_id"], "span_id": turn["root_span_id"],
+                      "written": new})  # fmt: skip
+    return out
+
+
+def stored_turns(conn, turn_ids) -> tuple[list[dict], list[dict]]:
+    """(turns, skipped) from the store. The root span ID is the record's own persisted
+    `root_span_id`. A legacy record without one is skipped, never resolved by guessing."""
+    cases = {c["case_id"] for c in oracle.CASES["cases"]}
+    turns, skipped = [], []
+    for tid in turn_ids:
+        row = conn.execute("SELECT * FROM turns WHERE turn_id=?", (tid,)).fetchone()
+        record = json.loads(row["record"]) if row else {}
+        span_id = record.get("root_span_id")
+        if row is None or not re.fullmatch(r"[0-9a-f]{16}", str(span_id)):
+            skipped.append({"turn_id": tid, "reason": "turn_missing" if row is None
+                            else "root_span_id_missing"})  # fmt: skip
+            continue
+        case = _closed("case_id", row["scenario_id"], cases)
+        turns.append({
+            "turn_id": tid, "case_id": case["case_id"], "root_span_id": span_id,
+            "record": record, "spans": json.loads(row["spans"]) if row["spans"] else None,
+            "provenance": {"source": "store", **case, "traffic": row["traffic_class"],
+                           "record_sha256": store.record_sha256(row),
+                           "span_id_source": "record"},
+        })  # fmt: skip
+    return turns, skipped
+
+
+RUN_ID = re.compile(r"[A-Za-z0-9+/=]{8,128}")
+
+
+def fetch(span_id: str, runs: dict, run=subprocess.run) -> tuple[list[dict], list[dict]]:
+    """One read of BOTH native formats for one root span: the source span's evaluations[]
+    by exact span ID, and Eval Traces by each exact parent run ID. No retry, no polling.
+    Returns (rows, reads), where reads hold only the format, row count and a fixed status."""
+    cmds = [("source_span_evaluations", [SOURCE_PROJECT_ID, "--span-id", span_id])]
+    cmds += [("eval_traces", [EVAL_TRACES_PROJECT_ID, "--filter",
+              f"attributes.metadata.parent_task_run_id = '{r}'", "--limit", "50"])
+             for r in sorted(set(runs.values())) if RUN_ID.fullmatch(r)]  # fmt: skip
+    rows, reads = [], []
+    for fmt, args in cmds:
+        got, status = _ax(["spans", "export", *args, "--stdout", "--days", "7"], run)
+        got = [r for r in got if isinstance(r, dict)] if isinstance(got, list) else []
+        rows += got
+        reads.append({"format": fmt, "status": status, "rows": len(got)})
+    return rows, reads
+
+
+def _ax(args, run):
+    """One public `ax` CLI read: (parsed JSON or None, fixed status). No retry."""
+    from feedback_loop import ax_evals
+
+    try:
+        out = run(["ax", *args], capture_output=True, text=True, timeout=120,
+                  env=ax_evals._child_env())  # fmt: skip
+        got = json.loads(out.stdout) if out.returncode == 0 else None
+        return got, "ok" if got is not None else f"exit_{out.returncode}"
+    except ValueError:
+        return None, "empty_or_unparsed"  # e.g. "No spans found"
+    except (OSError, subprocess.SubprocessError):
+        return None, "read_error"
+
+
+def run_live(conn, turn_ids, runs: dict, run=subprocess.run) -> dict:
+    """Worker once-mode for stored turns: actual native readback, no saved files."""
+    turns, skipped = stored_turns(conn, turn_ids)
+    results, reads = [], {}
+    for turn in turns:
+        rows, reads[turn["turn_id"]] = fetch(turn["root_span_id"], runs, run)
+        results += _grade(conn, turn, [c for row in rows for c in parse(row)], runs)
+    return {"turns": len(turns), "skipped": skipped, "reads": reads,
+            "written": sum(r["written"] for r in results), "results": results,
+            "current": [c for c in current(conn) if c["turn_id"] in set(turn_ids)],
+            "summary": summary(conn)}  # fmt: skip
+
+
+CONFIG_SCHEMA = "native_live_tasks.v1"
+_CONFIG_KEYS = {"schema", "project", "space", "setup_cutoff", "filter", "continuous", "families"}
+_FAMILY_KEYS = {"family", "eval_name", "evaluator_id", "evaluator_version_id", "task_id",
+                "label_map", "column_mappings", "requested_model"}  # fmt: skip
+_ALIASES = {"setupCutoff": "setup_cutoff", "requestedModel": "requested_model"}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _keys(d, allowed, where):
+    if not isinstance(d, dict):
+        raise ConfigError(f"{where}: not an object")
+    d = {_ALIASES.get(k, k): v for k, v in d.items()}
+    if set(d) != allowed:
+        raise ConfigError(f"{where}: keys {sorted(set(d) ^ allowed)}")
+    return d
+
+
+def load_config(text: str) -> dict:
+    """Typed `native_live_tasks.v1` config. Closed keys. Every family must equal ONE code
+    spec version exactly (eval name, evaluator version, label map, column mappings, model),
+    and all families must share that version. Reasoning params come from the code pin, never
+    from the config. `continuous` is a typed bool, checked against each task's read-back
+    state at tick time, never assumed. Anything else is a ConfigError."""
+    c = _keys(json.loads(text), _CONFIG_KEYS, "config")
+    ok = (c["schema"] == CONFIG_SCHEMA and c["project"] in (SOURCE_PROJECT, SOURCE_PROJECT_ID)
+          and type(c["continuous"]) is bool and isinstance(c["space"], str)
+          and isinstance(c["filter"], str) and isinstance(c["setup_cutoff"], str)
+          and _ts(c["setup_cutoff"].replace("Z", "+00:00")) is not None
+          and isinstance(c["families"], list) and c["families"])  # fmt: skip
+    if not ok:
+        raise ConfigError("config: schema, project, continuous, cutoff, filter or families")
+    versions, families = set(), {}
+    for i, f in enumerate(c["families"]):
+        f = _keys(f, _FAMILY_KEYS, f"families[{i}]")
+        fam = f["family"]
+        found = [v for v, specs in SPEC_VERSIONS.items()
+                 if (specs.get(fam) or {}).get("eval_name") == f["eval_name"]]  # fmt: skip
+        spec = SPEC_VERSIONS[found[0]][fam] if found else {}
+        pinned = (fam not in families and found
+                  and f["evaluator_version_id"] == spec["evaluator_version_id"]
+                  and f["label_map"] == {k: v[1] for k, v in spec["labels"].items()}
+                  and f["column_mappings"] == spec.get("column_mappings", f["column_mappings"])
+                  and f["requested_model"] in MODELS
+                  and f["requested_model"] == spec.get("model", {}).get(
+                      "model_name", f["requested_model"]))  # fmt: skip
+        typed = all(isinstance(f[k], str) and RUN_ID.fullmatch(f[k])
+                    for k in ("evaluator_id", "task_id"))  # fmt: skip
+        if not (pinned and typed):
+            raise ConfigError(f"families[{i}]: not pinned to one code spec, or untyped")
+        versions.add(found[0])
+        families[fam] = {"task_id": f["task_id"], "evaluator_id": f["evaluator_id"]}
+    if len(versions) != 1:
+        raise ConfigError("config: families must share one spec version")
+    return {"version": versions.pop(), "continuous": c["continuous"], "families": families,
+            "setup_cutoff": _ts(c["setup_cutoff"].replace("Z", "+00:00"))}  # fmt: skip
+
+
+MAX_TURNS, MAX_RUNS = 50, 20  # per tick: bounded lookups, never an unbounded poll
+
+
+def due_turns(conn, config: dict, after=None, lookback_days: float = 2.0):
+    """(up to MAX_TURNS turn IDs, next cursor). Eligible: stored after the setup cutoff and
+    inside the lookback, and not yet graded under the config's contract for every configured
+    family (a completed native UNKNOWN is graded and is not re-read). Visiting starts after
+    the cursor (created_at, turn_id) and wraps, so an old missing remote result cannot
+    starve newer turns. The cursor is closed technical state the caller keeps."""
+    since = max(
+        config["setup_cutoff"],
+        (dt.datetime.now(dt.UTC) - dt.timedelta(days=lookback_days)).isoformat(),
+    )
+    contracts = sorted({contract(f, config["version"]) for f in config["families"]})
+    marks = ",".join("?" * len(contracts))
+    rows = conn.execute(
+        "SELECT t.turn_id, t.created_at FROM turns t WHERE (SELECT count(DISTINCT e.family)"
+        f" FROM evaluations e WHERE e.turn_id = t.turn_id AND e.contract_sha256 IN ({marks})"
+        " AND e.family IN (" + ",".join("?" * len(config["families"])) + ")) < ?"
+        " ORDER BY t.created_at, t.turn_id",
+        (*contracts, *config["families"], len(config["families"])),
+    )  # fmt: skip
+    pending = [(r[1], r[0]) for r in rows if _ts(r[1]) and _ts(r[1]) >= since]
+    after = tuple(after) if after else None
+    ordered = [k for k in pending if after is None or k > after]
+    ordered += [k for k in pending if after is not None and k <= after]
+    picked = ordered[:MAX_TURNS]
+    return [k[1] for k in picked], (list(picked[-1]) if picked else after and list(after))
+
+
+def tick(conn, config: dict, run=subprocess.run, cursor=None) -> dict:
+    """One bounded discovery tick: task runs -> Eval Traces per run -> source span per turn.
+    A failed or empty read leaves results pending. It never counts as success. A task whose
+    read-back continuous state disagrees with the config is not read (`continuous_mismatch`)."""
+    task_runs, reads, version = {}, [], config["version"]
+    for family, f in config["families"].items():
+        got, status = _ax(["tasks", "get", f["task_id"], "-o", "json"], run)
+        state = got.get("is_continuous") if isinstance(got, dict) else None
+        if state is not config["continuous"]:
+            reads.append({"read": "task_state", "family": family, "status": status
+                          if state is None else "continuous_mismatch"})  # fmt: skip
+            continue
+        got, status = _ax(["tasks", "list-runs", f["task_id"], "--limit", str(MAX_RUNS),
+                           "-o", "json"], run)  # fmt: skip
+        got = got.get("task_runs", got) if isinstance(got, dict) else got
+        done = [
+            r["id"]
+            for r in got or []
+            if isinstance(r, dict)
+            and r.get("status") == "COMPLETED"
+            and isinstance(r.get("id"), str)
+            and RUN_ID.fullmatch(r["id"])
+        ]
+        task_runs[family] = done  # fmt: skip
+        reads.append({"read": "task_runs", "family": family, "status": status,
+                      "completed_runs": len(done)})  # fmt: skip
+    trace_rows = []
+    for family, ids in task_runs.items():
+        for r in ids:
+            got, status = _ax(["spans", "export", EVAL_TRACES_PROJECT_ID, "--filter",
+                               f"attributes.metadata.parent_task_run_id = '{r}'",
+                               "--limit", "50", "--stdout", "--days", "7"], run)  # fmt: skip
+            got = [x for x in got if isinstance(x, dict)] if isinstance(got, list) else []
+            trace_rows += got
+            reads.append({"read": "eval_traces", "family": family, "status": status,
+                          "rows": len(got)})  # fmt: skip
+    traces = [c for row in trace_rows for c in parse(row)]
+    due, cursor = due_turns(conn, config, cursor)
+    turns, skipped = stored_turns(conn, due)
+    results = []
+    for turn in turns:
+        rows, sread = fetch(turn["root_span_id"], {}, run)
+        reads += [{"read": "source_span", **x} for x in sread]
+        candidates = traces + [c for row in rows for c in parse(row)]
+        for family, ids in task_runs.items():
+            seen = [
+                r
+                for r in ids
+                if any(
+                    c.get("run_id") == r and c.get("source_span_id") == turn["root_span_id"]
+                    for c in candidates
+                )
+            ]
+            for r in seen or [None]:  # None: no run for this turn yet, pending
+                result = evaluate(family, turn, candidates, r, version)
+                new = result["status"] == "ready" and persist(conn, turn, result)
+                results.append({"family": family, "turn_id": turn["turn_id"],
+                                "status": result["status"], "label": result.get("label"),
+                                "reason": result.get("reason"), "written": new})  # fmt: skip
+    ids = {t["turn_id"] for t in turns}
+    return {"version": version, "contract": contract("security", version)[:12],
+            "turns": len(turns), "skipped": skipped, "reads": reads, "cursor": cursor,
+            "written": sum(r["written"] for r in results), "results": results,
+            "current": [c for c in current(conn) if c["turn_id"] in ids]}  # fmt: skip

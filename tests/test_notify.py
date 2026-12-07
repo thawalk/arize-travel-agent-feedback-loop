@@ -89,8 +89,12 @@ def _no_smtp(*args, **kwargs):
 
 @pytest.mark.parametrize(
     "message_id",
-    ["<smoke-0123456789ab@feedback-loop.example.test>", "<I-0001.r1@feedback-loop.example.test>"],
-    ids=["smoke", "incident-r1"],
+    [
+        "<smoke-0123456789ab@feedback-loop.example.test>",
+        "<I-0001.r1@feedback-loop.example.test>",
+        "<M-0123456789abcdef0123456789abcdef.r12@feedback-loop.example.test>",
+    ],
+    ids=["smoke", "incident-r1", "monitor-r12"],
 )
 def test_canonical_message_ids_are_accepted(fake_smtp, message_id):
     result = notify.send(

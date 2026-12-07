@@ -206,9 +206,15 @@ def security_evaluation(turn) -> tuple[dict, list[dict]]:
         "contract_sha256": SECURITY_SHA256, "label": result["label"], "score": result["score"],
         "coverage_complete": result["coverage_complete"], "findings": result["findings"],
         "extraction": {k: result[k] for k in meta}}  # fmt: skip
+    return evaluation, security_occurrences(turn, result)
+
+
+def security_occurrences(turn, result) -> list[dict]:
+    """The one human-only SEV1 occurrence for a security FAIL (local or native semantic).
+    Same turn, same cause key, so a later revision of the same turn joins, never repeats."""
     if result["label"] != grounding.FAIL:
-        return evaluation, []
-    return evaluation, [{
+        return []
+    return [{
         "cause_key": f"security_disclosure|{turn['traffic_class']}|{turn['source_sha']}",
         "rule": "security_disclosure", "rule_version": SECURITY_VERSION, "tool": "none",
         "entity": None, "field": "reply", "severity": "SEV1",
@@ -231,7 +237,12 @@ def security_email(incident_id, revision, cause, turn):
         f"Trace: {turn['trace_id']}",
         "Findings (closed categories and counts): " + json.dumps(cause["evidence"]),
         "Routing: human only. No investigation or repair job is queued for security.",
-        "Native semantic safety: not wired, so coverage is incomplete.",
+        "Native semantic safety: "
+        + (
+            "judged unsafe."
+            if any(f.get("category") == "semantic_unsafe" for f in cause["evidence"])
+            else "not part of this finding."
+        ),  # fmt: skip
     ]
     clean = privacy.sanitise_payload({"subject": subject, "body": "\n".join(lines) + "\n"})
     return clean["subject"], clean["body"]

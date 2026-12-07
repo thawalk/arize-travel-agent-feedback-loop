@@ -195,16 +195,21 @@ def _coverage(turns, evaluations) -> dict | None:
     if turns is None or evaluations is None:
         return None
     families, rows = {}, {}
+
     # Quality-bridge rows are immutable revisions: count only the one current result per
     # (turn, family), never the history. Other rows keep their per-row count.
-    bridge = [e for e in evaluations if e.get("kind") == "native_quality_bridge"]
+    # The local-only security row is that turn's baseline in the same selection.
+    def is_bridge(e):
+        return e.get("kind") == "native_quality_bridge" or e["family"] == "security"
+
+    bridge = [e for e in evaluations if is_bridge(e)]
     current = []
     if bridge:
         from feedback_loop import native_quality
 
         current = [{"turn_id": t, "family": f, **c}
                    for (t, f), c in native_quality.select_current(bridge).items()]  # fmt: skip
-    for e in [e for e in evaluations if e.get("kind") != "native_quality_bridge"] + current:
+    for e in [e for e in evaluations if not is_bridge(e)] + current:
         f = families.setdefault(e["family"], {"family": e["family"], "labels": {}})
         f["labels"][e.get("label")] = f["labels"].get(e.get("label"), 0) + 1
         rows.setdefault(e["family"], set()).add(e["turn_id"])

@@ -69,6 +69,8 @@ def test_two_turn_conversation_unchanged_and_traced_per_turn(traced):
         assert root.attributes["feedback_loop.traffic_class"] == "generator_baseline"
         assert root.attributes["feedback_loop.provider"] == "stub"
         assert root.attributes["feedback_loop.privacy.status"] == "ok"
+        local = json.loads(root.attributes["feedback_loop.security_local"])
+        assert set(local) == {"schema", "checks_run", "findings"}  # closed, no values
         assert root.start_time <= children[0].start_time and children[-1].end_time <= root.end_time
         llm = children[0].attributes
         assert llm[Attr.LLM_MODEL_NAME] == "stub-claude-haiku-4-5"

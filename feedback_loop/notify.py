@@ -26,10 +26,12 @@ SENDER = "feedback-loop@example.test"
 RECIPIENT = "engineering-product@example.test"
 MESSAGE_ID_DOMAIN = "feedback-loop.example.test"
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
-# Only our own deterministic IDs: a smoke token, or incident + revision (I-0001.r1), so a
-# retry of the same revision reuses its Message-ID. No caller text reaches the header.
+# Only our own deterministic IDs: a smoke token, incident + revision (I-0001.r1), or a rate
+# monitor state UUID + incident sequence (M-<32 hex>.r1), so a retry of the same revision
+# reuses its Message-ID. No caller text reaches the header.
 MESSAGE_ID = re.compile(
-    r"<(?:smoke-[0-9a-f]{12}|I-[0-9]{4,}\.r[1-9][0-9]*)@feedback-loop\.example\.test>"
+    r"<(?:smoke-[0-9a-f]{12}|I-[0-9]{4,}\.r[1-9][0-9]*|M-[0-9a-f]{32}\.r[1-9][0-9]*)"
+    r"@feedback-loop\.example\.test>"
 )
 SMOKE_BODY = (
     "This is a transport smoke, not an agent-detected failure, no repair job started.\n"

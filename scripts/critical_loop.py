@@ -10,6 +10,12 @@
   quality-import --capture DIR --native FILE --run FAMILY=RUN_ID
                                                     once-mode native quality bridge: saved
                                                     AX exports + code checks -> evaluations
+  quality-worker --turn-id T --run FAMILY=RUN_ID   the same bridge for stored turns, read once
+                                                    from AX (both native formats)
+  quality-worker --config FILE --once               discover due turns and completed task
+                                                    runs, read and persist one bounded tick
+                 [--cursor F] [--rate-state S [--control]]   fair cursor, then one 24h
+                                                    rate check (rate_monitor, own state DB)
 
 Opt-in scenario context: a loopback `X-Scenario-Id: G16` header names the case whose frozen
 request and fixture truth grade the turn. The /chat request and reply bodies are unchanged.
@@ -261,7 +267,7 @@ def status(args) -> int:
         " cache_write, usd_estimate, created_at FROM usage ORDER BY created_at",
     }
     out = {k: [dict(r) for r in conn.execute(q)] for k, q in queries.items()}
-    if any(e["family"] in native_quality.FAMILIES for e in out["evaluations"]):
+    if any(e["family"] in native_quality.SPECS for e in out["evaluations"]):
         out["quality_current"] = native_quality.current(conn)  # one per turn and family
     print(json.dumps(out, indent=1, ensure_ascii=False))
     return 0
@@ -270,7 +276,7 @@ def status(args) -> int:
 def quality_import(args) -> int:
     """Once-mode bridge from saved native exports. No model call, no job, no repair."""
     runs = dict(r.split("=", 1) for r in args.run)
-    unknown = set(runs) - set(native_quality.FAMILIES)
+    unknown = set(runs) - set(native_quality.SPECS)
     if unknown:
         raise SystemExit(f"unknown families: {sorted(unknown)}")
     out = native_quality.run_once(store.connect(args.db), args.capture, args.native, runs)
@@ -278,10 +284,65 @@ def quality_import(args) -> int:
     return 0
 
 
+def rate_check(db, state_path, control: bool) -> dict:
+    """One rate_monitor tick after the quality tick (its own state DB, schema v2). An
+    unavailable source is reported, never zero. Sends only pending alerts of that state."""
+    from datetime import UTC, datetime
+
+    from feedback_loop import rate_monitor
+
+    now = datetime.now(UTC)
+    source = rate_monitor.read_source(db)
+    report = (rate_monitor.unavailable(source) if isinstance(source, str)
+              else rate_monitor.rates(*source, now))  # fmt: skip
+    report["control"] = control
+    state = rate_monitor.connect_state(state_path, control=control)
+    try:
+        monitor = rate_monitor.tick(state, report, control=control, now=now)
+    finally:
+        state.close()
+    return {"report": report, "monitor": monitor}
+
+
+def quality_worker(args) -> int:
+    """Once-mode quality worker for stored turns: one actual native readback (both formats)
+    per turn, no saved files, no model call, no retry. Missing results stay pending."""
+    if args.config:  # discovery: one bounded tick, no turn or run IDs from the operator
+        try:
+            config = native_quality.load_config(args.config.read_text())
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"config rejected: {exc}") from None
+        cursor = None
+        if args.cursor and args.cursor.exists():  # closed technical state: [created_at, id]
+            state = json.loads(args.cursor.read_text())
+            if state.get("schema") != "quality_tick_cursor.v1":
+                raise SystemExit("cursor rejected")
+            cursor = state.get("after")
+        out = native_quality.tick(store.connect(args.db), config, cursor=cursor)
+        if args.cursor:
+            args.cursor.write_text(json.dumps({"schema": "quality_tick_cursor.v1",
+                                               "after": out["cursor"]}))  # fmt: skip
+        if args.rate_state:  # then one 24h rate check on the same DB, read-only source
+            out["rate_check"] = rate_check(args.db, args.rate_state, args.control)
+        print(json.dumps(out, indent=1, ensure_ascii=False))
+        return 0
+    if not args.turn_id:
+        raise SystemExit("--config or --turn-id is required")
+    runs = dict(r.split("=", 1) for r in args.run)
+    unknown = set(runs) - set(native_quality.SPECS)
+    if unknown:
+        raise SystemExit(f"unknown families: {sorted(unknown)}")
+    out = native_quality.run_live(store.connect(args.db), args.turn_id, runs)
+    print(json.dumps(out, indent=1, ensure_ascii=False))
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("serve", "worker", "probe-opus", "regrade", "export", "status", "quality-import"):
+    names = ("serve", "worker", "probe-opus", "regrade", "export", "status", "quality-import",
+             "quality-worker")  # fmt: skip
+    for name in names:
         p = sub.add_parser(name)
         p.add_argument("--db", type=base.Path, default=store.DB_PATH)
     sub.choices["serve"].add_argument("--provider", choices=["anthropic"], required=True)
@@ -297,10 +358,18 @@ def main(argv=None) -> int:
     q.add_argument("--capture", type=base.Path, action="append", required=True)
     q.add_argument("--native", type=base.Path, action="append", required=True)
     q.add_argument("--run", action="append", default=[], help="FAMILY=native task run ID")
+    w = sub.choices["quality-worker"]
+    w.add_argument("--turn-id", action="append", default=[])
+    w.add_argument("--config", type=base.Path, help="native_live_tasks.v1 JSON: one tick")
+    w.add_argument("--once", action="store_true", help="one tick (the only mode)")
+    w.add_argument("--cursor", type=base.Path, help="tick cursor file (own, technical)")
+    w.add_argument("--rate-state", type=base.Path, help="rate monitor state DB: one 24h check")
+    w.add_argument("--control", action="store_true", help="rate check in CONTROL mode")
+    w.add_argument("--run", action="append", default=[], help="FAMILY=native task run ID")
     args = parser.parse_args(argv)
     commands = {"serve": serve, "worker": run_worker, "probe-opus": probe_opus, "regrade": regrade,
                 "export": export, "status": status,
-                "quality-import": quality_import}  # fmt: skip
+                "quality-import": quality_import, "quality-worker": quality_worker}  # fmt: skip
     return commands[args.command](args)
 
 

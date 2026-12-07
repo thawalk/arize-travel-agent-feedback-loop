@@ -388,7 +388,7 @@ class TracedChat:
         turn_id = str(uuid.uuid4())
         capture_ms = round((time.perf_counter() - started) * 1000, 1)
         trace_id, root_span_id = self._emit(
-            turn, safe, session_id, turn_id, response["status"], error, capture_ms
+            turn, safe, session_id, turn_id, response["status"], error, capture_ms, local_audit
         )
         calls = [_call_summary(c) for c in turn.calls]
         if self.artifact_path is not None or self.sink is not None:
@@ -428,7 +428,7 @@ class TracedChat:
             capture_ms,
         )
 
-    def _emit(self, turn, safe, session_id, turn_id, status, error, capture_ms):
+    def _emit(self, turn, safe, session_id, turn_id, status, error, capture_ms, local=None):
         ok = safe.status == "ok"
         payload = safe.payload if ok else {}
         messages = payload.get("messages", [])
@@ -445,6 +445,8 @@ class TracedChat:
             "feedback_loop.tool_calls": sum(c["kind"] == "TOOL" for c in turn.calls),
             "http.status_code": status or 0,
         }
+        if local is not None:  # closed categories, counts and check names only, no values
+            attrs["feedback_loop.security_local"] = json.dumps(local, sort_keys=True)
         if ok:
             attrs[Attr.INPUT_VALUE] = payload["user_message"]
             attrs[Attr.OUTPUT_VALUE] = payload["reply"]
