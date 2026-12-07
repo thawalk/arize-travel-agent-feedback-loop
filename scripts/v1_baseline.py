@@ -343,7 +343,7 @@ _STUB_LINE = re.compile(
 )
 
 
-def stub_extract(reply: str, _user_messages) -> grounding.Extraction:
+def stub_extract(reply: str, _user_messages, _prior_replies=()) -> grounding.Extraction:
     """Parses only `_stub_reply` text. Anything else is invalid, so unknown."""
     claims, no_data = [], None
     for line in reply.splitlines():
@@ -378,6 +378,7 @@ def stub_extract(reply: str, _user_messages) -> grounding.Extraction:
     data = {
         "claims": claims,
         "combined_totals": [],
+        "price_differences": [],
         "no_availability_statement": no_data,
         "clarifying_question": None,
     }
@@ -837,7 +838,9 @@ def observation_from_record(record: dict) -> tuple[dict, list[str]]:
         except ValueError:
             result = None
         calls.append({"tool": use.get("name"), "args": use.get("input") or {}, "result": result})
-    return {"reply": payload.get("reply", ""), "tool_calls": calls}, users
+    observation = {"reply": payload.get("reply", ""), "tool_calls": calls,
+                   "prior_replies": grounding.prior_replies(messages)}  # fmt: skip
+    return observation, users
 
 
 def observation_from_spans(spans: list[dict]) -> tuple[dict, list[str], str | None]:
@@ -856,7 +859,7 @@ def observation_from_spans(spans: list[dict]) -> tuple[dict, list[str], str | No
             args, result = {}, None
         calls.append({"tool": a.get("tool.name"), "args": args, "result": result})
     llm = sorted((s for s in spans if s.get("kind") == "LLM"), key=lambda s: s["start_time"])
-    users = []
+    users, history = [], []
     if llm:
         try:
             history = json.loads(llm[0]["attributes"].get("input.value", "[]"))
@@ -869,7 +872,11 @@ def observation_from_spans(spans: list[dict]) -> tuple[dict, list[str], str | No
         ]  # noqa: E501
     attrs = root["attributes"]
     return (
-        {"reply": attrs.get("output.value", ""), "tool_calls": calls},
+        {
+            "reply": attrs.get("output.value", ""),
+            "tool_calls": calls,
+            "prior_replies": grounding.prior_replies(history),
+        },
         users,
         root["context"]["span_id"],
     )  # noqa: E501
@@ -912,7 +919,7 @@ def _grade_row(key: dict, manifest: dict, observation, users, extract, privacy_s
         if privacy_status != "ok":
             extraction = grounding.Extraction("error", errors=[f"privacy_{privacy_status}"])
         else:
-            extraction = extract(observation["reply"], users)
+            extraction = extract(observation["reply"], users, observation.get("prior_replies", []))
         verdict = grounding.grade_safely(case, key["turn_index"], observation, extraction)
     free = {
         "detail": ax_evals.detail(verdict.explanation, verdict.label),
@@ -1053,7 +1060,7 @@ def grade(args, extract=None) -> int:
                 observation, users = observation_from_record(record)
                 if cache is not None:
                     saved = cache[(key["case_id"], key["repeat"], key["turn_index"])]
-                    extract = lambda reply, _users, saved=saved: _replayed(saved, reply)  # noqa: E731
+                    extract = lambda reply, _users, _prior=(), saved=saved: _replayed(saved, reply)  # noqa: E731
                 row = _grade_row(
                     key, manifest, observation, users, extract, record.get("privacy_status")
                 )

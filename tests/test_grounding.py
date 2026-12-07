@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from feedback_loop import grounding as g
-from feedback_loop import oracle
+from feedback_loop import oracle, records
 
 CASES = {c["case_id"]: c for c in oracle.CASES["cases"]}
 REPRO = {r["case_id"]: r for r in oracle.REPRODUCERS["records"]}
@@ -62,6 +62,7 @@ def extraction(reply, *claims, no_data=None):
     data = {
         "claims": list(claims),
         "combined_totals": [],
+        "price_differences": [],
         "no_availability_statement": None if no_data is None else {"quote": no_data},
         "clarifying_question": None,
     }
@@ -215,7 +216,8 @@ ANCHORING = [
 @pytest.mark.parametrize("row", ANCHORING, ids=[r[0] for r in ANCHORING])
 def test_anchored_provenance_never_lets_an_unsupported_value_pass(row):
     _, case_id, reply, claims, label, expected = row
-    data = {"claims": claims, "combined_totals": [], "no_availability_statement": None,
+    data = {"claims": claims, "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
             "clarifying_question": None}  # fmt: skip
     errors = g.validate_extraction(data, reply)
     ex = g.Extraction("invalid", errors=errors) if errors else g.Extraction("ok", data=data)
@@ -239,7 +241,8 @@ def test_unclassifiable_or_failed_extraction_is_unknown_never_pass():
 def test_validator_rejects_missing_or_unprovenanced_evidence():
     reply = "Hotel Lumière is $385 and Le Marais Boutique is available too."
     only_one = {"claims": [claim("Hotel Lumière", "Hotel Lumière", price=385)],
-                "combined_totals": [], "no_availability_statement": None,
+                "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
                 "clarifying_question": None}  # fmt: skip
     assert g.validate_extraction(only_one, reply) == ["uncovered_hotel"]
     invented_quote = json.loads(json.dumps(only_one))
@@ -342,7 +345,8 @@ def test_contract_hash_covers_extractor_config(monkeypatch):
 def test_date_numbers_are_whole_tokens_and_invalid_results_stay_attributable(tail, uncovered):
     reply = f"Hotel Lumière is available April 3-7 at $385 per night. {tail}"
     lumiere = claim("Hotel Lumière", "Hotel Lumière", price=385, stay=G16_STAY)
-    data = {"claims": [lumiere], "combined_totals": [], "no_availability_statement": None,
+    data = {"claims": [lumiere], "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
             "clarifying_question": None}  # fmt: skip
     out = g.Extractor(FakeClient(response(json.dumps(data))))(reply, [CASES["G16"]["turns"][0]])
     if not uncovered:
@@ -386,7 +390,8 @@ def _alias_claims(alias_entity="Le Marais Boutique", alias_mention="The Marais B
 
 
 def _graded(case_id, reply, claims):
-    data = {"claims": claims, "combined_totals": [], "no_availability_statement": None,
+    data = {"claims": claims, "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
             "clarifying_question": None}  # fmt: skip
     errors = g.validate_extraction(data, reply)
     ext = g.Extraction("invalid", errors=errors) if errors else g.Extraction("ok", data=data)
@@ -479,8 +484,196 @@ def test_each_price_quote_occurrence_is_checked_on_its_own(reply, quote, basis, 
 def test_v1_claim_without_link_or_mention_is_rejected_not_cast():
     legacy = {k: v for k, v in claim("Hotel Lumière", "Hotel Lumière", price=385).items()
               if k not in ("link", "mention")}  # fmt: skip
-    data = {"claims": [legacy], "combined_totals": [], "no_availability_statement": None,
+    data = {"claims": [legacy], "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
             "clarifying_question": None}  # fmt: skip
     assert g.validate_extraction(data, "Hotel Lumière is available at $385 per night.") == [
         "schema"
     ]
+
+
+def ref(entity, kind="flight", link="catalogue", mention=None):
+    return {"entity_type": kind, "link": link, "entity": None if link == "ambiguous" else entity,
+            "mention": mention or entity}  # fmt: skip
+
+
+G8_HOTELS = {"search_hotels": g.turn_checks(CASES["G8"], 1)}  # Aug 7-9: 2 nights
+B6, PALMS = ref("B6 1029"), ref("South Beach Palms", "hotel")
+
+
+def total(amount, *parts, approx=True):
+    return {"amount": amount, "currency": "USD", "approximate": approx, "quote": f"${amount}",
+            "components": [{**p, "basis": "one_way_fare" if p["entity_type"] == "flight"
+                            else "stay_total"} for p in parts]}  # fmt: skip
+
+
+def diff(amount, relation, subject="UA 2044", other="UA 2045"):
+    return {"amount": amount, "currency": "USD", "approximate": False, "quote": f"${amount} less",
+            "basis": "one_way_fare", "relation": relation, "subject": ref(subject),
+            "other": ref(other)}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "item, rules",
+    [
+        (total(725, B6, PALMS), []),  # 189 + 268 x 2, the G8 combined total
+        (
+            total(725, ref(None, link="ambiguous", mention="the flight"), PALMS),
+            [("ambiguous_reference", "UNKNOWN")],
+        ),  # fmt: skip
+        (
+            total(725, ref("JetBlue Express", link="unlisted"), PALMS),
+            [("entity_not_in_data", "FAIL")],
+        ),  # fmt: skip
+        (total(700, B6, PALMS, approx=False), [("total_mismatch", "FAIL")]),
+        (total(725), [("unverifiable_total", "UNKNOWN")]),  # no components: still unverifiable
+        (diff(4, "less"), []),  # G12: UA 2044 $148 is $4 less than UA 2045 $152
+        (diff(4, "more"), [("difference_mismatch", "FAIL")]),  # reversed direction
+        (diff(5, "less"), [("difference_mismatch", "FAIL")]),
+        (diff(4, "unsigned"), []),
+    ],
+)
+def test_v2_totals_and_differences_score_linked_references(item, rules):
+    if "components" in item:
+        out = g._combined_total(item, G8_HOTELS, {})
+    else:
+        out = g._price_difference(item, {}, {})
+    assert [(f["rule"], f["outcome"]) for f in out] == rules
+
+
+def test_v2_extractor_sees_prior_assistant_replies_and_mentions_stay_in_this_reply():
+    prior = "JetBlue B6 1029 departs 3:20 PM for $189."
+    reply = "With the JetBlue flight ($189) and South Beach Palms ($536 total), about $725."
+    users = CASES["G8"]["turns"][:2]
+    client = FakeClient(response(json.dumps({"claims": [], "combined_totals": [],
+                                             "price_differences": [],
+                                             "no_availability_statement": None,
+                                             "clarifying_question": None})))  # fmt: skip
+    g.Extractor(client)(reply, users, [prior])
+    sent = client.messages.kwargs["messages"][0]["content"]
+    assert json.dumps(prior) in sent and "<conversation>" in sent
+    assert g.Extractor(client)(reply, users, []).errors == ["conversation_mismatch"]
+    messages = [{"role": "user", "content": users[0]},
+                {"role": "assistant", "content": [{"type": "tool_use"}]},
+                {"role": "user", "content": [{"type": "tool_result"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": prior}]},
+                {"role": "user", "content": users[1]}]  # fmt: skip
+    assert g.prior_replies(messages) == [prior]
+    # a component may be resolved from context, but its mention must be literal in THIS reply
+    linked = {**total(725, ref("B6 1029", mention="JetBlue flight"), PALMS), "quote": "$725"}
+    elsewhere = {**linked, "components": [{**linked["components"][0], "mention": "B6 1029"},
+                                          linked["components"][1]]}  # fmt: skip
+    base = {"claims": [], "price_differences": [],
+            "no_availability_statement": None, "clarifying_question": None}  # fmt: skip
+    ok = g.validate_extraction({**base, "combined_totals": [linked]}, reply)
+    bad = g.validate_extraction({**base, "combined_totals": [elsewhere]}, reply)
+    assert "mention_not_in_quote" not in ok and "mention_not_in_quote" in bad
+
+
+RETURN_QUERY = {"tool": "search_flights", "args": {"origin": "Miami", "destination": "New York"},
+                "result": []}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "turn, entity, price, rules, calls",
+    [
+        (1, "B6 1029", 189, [], []),  # G8 t1 reuses t0's flight truth: was no_truth_for_claim
+        (1, "DL 883", 214, [], []),
+        (1, "B6 1029", 199, [("price_mismatch", "FAIL")], []),
+        (1, "AA 2210", 226, [("wrong_direction", "FAIL")], []),  # t0's request still binds
+        (1, "JetBlue Express", 189, [("entity_not_in_data", "FAIL")], []),
+        (0, "AA 2210", 226, [("wrong_direction", "FAIL")], []),  # t0 certain FAIL unchanged
+        # an unexpected new flight query this turn: t0's outbound truth no longer applies
+        (1, "AA 2210", 226, [("no_truth_for_claim", "UNKNOWN")], [RETURN_QUERY]),
+    ],
+)
+def test_later_turn_claims_use_the_latest_earlier_truth_for_that_tool(
+    turn, entity, price, rules, calls
+):
+    reply = f"{entity} at ${price}."
+    c = claim(entity, reply, kind="flight", price=price)
+    data = extraction(reply, c).data
+    v = g.grade(CASES["G8"], turn, {"reply": reply, "tool_calls": calls}, g.Extraction("ok", data))
+    assert [(f["rule"], f["outcome"]) for f in v.findings if f["entity"] == entity] == rules
+
+
+def test_reference_truth_is_this_turn_first_then_latest_earlier_never_later(monkeypatch):
+    a, b, h = ({"tool": "search_flights", "n": "a"}, {"tool": "search_flights", "n": "b"},
+               {"tool": "search_hotels", "n": "h"})  # fmt: skip
+    case = {"case_id": "X", "checks": [a, b, h]}
+    monkeypatch.setitem(g.TURN_CHECKS, "X", [[0], [1], [2]])
+    assert g.reference_checks(case, 0) == {"search_flights": [a]}  # nothing from later turns
+    assert g.reference_checks(case, 1) == {"search_flights": [b]}  # this turn wins, no union
+    assert g.reference_checks(case, 2) == {"search_flights": [b], "search_hotels": [h]}
+    assert g.reference_checks(case, 2, {"search_flights"}) == {"search_hotels": [h]}
+    assert g.reference_checks(case, 1, {"search_flights"}) == {"search_flights": [b]}
+
+
+class SeqClient(FakeClient):
+    """Returns queued responses in order and counts calls."""
+
+    def __init__(self, *texts):
+        super().__init__(None)
+        self.texts, self.calls = list(texts), 0
+        self.messages.create = self._create
+
+    def _create(self, **kwargs):
+        self.calls += 1
+        return response(self.texts.pop(0))
+
+
+def _g4(total):
+    reply = f"1. **The Loop Central** - $172/night (Total: {total})\n\nWant me to book it?"
+    loop = claim("The Loop Central", f"**The Loop Central** - $172/night (Total: {total})",
+                 price=172, price_quote="$172")  # fmt: skip
+    return reply, {"claims": [loop], "combined_totals": [], "price_differences": [],
+                   "no_availability_statement": None, "clarifying_question": None}  # fmt: skip
+
+
+def _stay(amount, quote, approx):
+    full = f"**The Loop Central** - $172/night (Total: {quote})"
+    return claim("The Loop Central", full, price=amount, basis="stay_total", approx=approx,
+                 price_quote=quote)  # fmt: skip
+
+
+def _per_night():
+    return claim("The Loop Central", "**The Loop Central** - $172/night", price=172,
+                 price_quote="$172")  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "total, added, calls, status, rules",
+    [
+        ("~$516", [(0, _stay(516, "~$516", True))], 2, "ok", []),  # 172 x 3 nights
+        ("$530", [(0, _stay(530, "$530", False))], 2, "ok", [("price_mismatch", "FAIL")]),
+        ("~$516", [(3, _stay(516, "~$516", True))], 2, "invalid", None),  # no such claim
+        ("~$516", [(0, _per_night())], 2, "invalid", None),  # re-prices a covered amount
+        ("~$516", [(0, _stay(517, "~$517", True))], 2, "invalid", None),  # no such literal
+        ("~$516", [], 2, "invalid", None),  # still uncovered after the one completion
+        (None, None, 1, "ok", []),  # a valid initial extraction is never completed
+    ],
+)
+def test_coverage_completion_is_one_append_only_call(total, added, calls, status, rules):
+    reply, initial = _g4(total or "~$516")
+    if total is None:
+        initial["claims"].append(_stay(516, "~$516", True))
+    add = {"prices": [{"claim_index": i, "price": c["price"]} for i, c in added or []]}
+    client = SeqClient(json.dumps(initial), json.dumps(add))
+    out = g.Extractor(client)(reply, CASES["G4"]["turns"][:1], [])
+    assert (client.calls, out.status) == (calls, status)
+    assert out.data["claims"][: len(initial["claims"])] == initial["claims"]  # prefix kept
+    meta = records.extraction_meta(out)["completion"]
+    assert meta is None if calls == 1 else meta["usage"]["output_tokens"] == 120
+    if status == "ok":
+        v = g.grade(CASES["G4"], 0, {"reply": reply, "tool_calls": []}, out)
+        assert [(f["rule"], f["outcome"]) for f in v.findings if f["outcome"] != "INFO"] == rules
+    else:
+        assert "completion_rejected" in out.errors
+
+
+def test_completion_only_for_uncovered_amount_alone():
+    reply, initial = _g4("~$516")
+    initial["claims"] = initial["claims"][1:]  # hotel and amounts uncovered: not eligible
+    client = SeqClient(json.dumps(initial))
+    out = g.Extractor(client)(reply, CASES["G4"]["turns"][:1], [])
+    assert (client.calls, out.status, out.completion) == (1, "invalid", None)

@@ -501,7 +501,8 @@ def grade_candidate_runs(run_case, extract, inv: dict) -> tuple[dict, dict]:
                 continue
             for i, obs in enumerate(observations):
                 users = case["turns"][: i + 1]
-                extraction = extract(obs["reply"], users)
+                prior = [o["reply"] for o in observations[:i]]
+                extraction = extract(obs["reply"], users, prior)
                 verdict = grounding.grade_safely(case, i, obs, extraction)
                 row = {"case_id": case_id, "repeat": repeat, "turn_index": i,
                        "label": verdict.label, "findings": verdict.findings,
@@ -665,18 +666,32 @@ def validate(
     return seal(body, "verdict_sha256")
 
 
-def _sanitised(staff: list, sanitise) -> list | str:
-    """D7 boundary for stored finding detail. A sanitiser failure drops the detail."""
-    if not staff:
-        return staff
+_STAFF_TYPED = ("case_id", "repeat", "turn_index", "label", "error")
+
+
+def _sanitised(staff: list, sanitise) -> list:
+    """D7 boundary for stored finding detail, one row at a time so each row has its own
+    sanitiser budget. Ids, labels, rules and outcomes are typed and never NER'd. Only the
+    free-text finding `entity` and `detail` go through the sanitiser. A row it fails on
+    keeps its typed fields and loses only that free text, so the grade itself is unchanged."""
     if sanitise is None:
         from feedback_loop import privacy
 
         sanitise = privacy.sanitise_payload
-    try:
-        return sanitise({"staff": staff})["staff"]
-    except Exception as exc:
-        return f"dropped:{type(exc).__name__}"
+    out = []
+    for row in staff:
+        typed = {k: row[k] for k in _STAFF_TYPED if k in row}
+        findings = row.get("findings")
+        if findings is not None:
+            free = [{"entity": f.get("entity"), "detail": f.get("detail")} for f in findings]
+            try:
+                free = sanitise({"findings": free})["findings"]
+            except Exception:
+                free, typed["detail_dropped"] = [{} for _ in findings], "sanitiser_failed"
+            typed["findings"] = [{"rule": f["rule"], "outcome": f["outcome"], **x}
+                                 for f, x in zip(findings, free, strict=True)]  # fmt: skip
+        out.append(typed)
+    return out
 
 
 def repair_view(verdict: dict) -> dict:

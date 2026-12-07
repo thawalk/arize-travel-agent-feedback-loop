@@ -55,7 +55,7 @@ def evaluate(turn, extract, observe) -> tuple[grounding.Verdict, grounding.Extra
     index = len(users) - 1
     if index < 0 or index >= len(case["turns"]) or users != case["turns"][: index + 1]:
         return _unknown("scenario_text_mismatch", case["case_id"]), None
-    extraction = extract(observation["reply"], users)
+    extraction = extract(observation["reply"], users, observation.get("prior_replies", []))
     return grounding.grade_safely(case, index, observation, extraction), extraction
 
 

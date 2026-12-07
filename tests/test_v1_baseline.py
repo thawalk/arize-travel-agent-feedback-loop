@@ -447,7 +447,7 @@ def test_grade_ax_rows_use_the_producer_repeat_1(out):
 
 def test_cached_replay_regrades_saved_extractions_with_zero_calls(out, monkeypatch):
     capture()
-    as_opus = lambda reply, users: dataclasses.replace(  # noqa: E731
+    as_opus = lambda reply, users, *_: dataclasses.replace(  # noqa: E731
         cli.stub_extract(reply, users), model=grounding.EXTRACTOR["model"]
     )
     cli.grade(SimpleNamespace(from_run="cap", run_label="src", extractor="opus"), extract=as_opus)
@@ -489,12 +489,12 @@ def test_grade_row_keeps_typed_metadata_and_still_redacts_free_text():
     usage = {"input_tokens": 3822, "output_tokens": 1640, "cache_read_input_tokens": 0,
              "cache_creation_input_tokens": 0}  # fmt: skip
 
-    def good(r, users):
+    def good(r, users, *_):
         e = cli.stub_extract(r, users)
         e.model, e.usage = "claude-opus-5-5", usage
         return e
 
-    def hostile(r, users):  # free-text canary, untrusted model string, non-integer usage
+    def hostile(r, users, *_):  # free-text canary, untrusted model string, non-integer usage
         bad = {**usage, "cache_read_input_tokens": "Jane Doe", "cache_creation_input_tokens": True}
         return cli.grounding.Extraction(
             "invalid",

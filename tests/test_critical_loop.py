@@ -91,7 +91,7 @@ def test_controls_incident_redelivery_and_smtp_retry(loop):
     assert post(G16).status_code == 200  # faithful to the defective tool: offers Le Marais
     assert post("Any hotels in Paris next week?").status_code == 200  # not G16's request
     calls = []
-    _drain(conn, lambda reply, users: calls.append(reply) or base.stub_extract(reply, users))
+    _drain(conn, lambda reply, users, *_: calls.append(reply) or base.stub_extract(reply, users))
     labels = [
         r[0]
         for r in conn.execute(
@@ -167,7 +167,7 @@ def test_no_reply_without_durable_turn_and_slow_eval_never_blocks_email(loop, mo
     )
     entered, release, sent, stop = threading.Event(), threading.Event(), [], threading.Event()
 
-    def slow(reply, users):
+    def slow(reply, users, *_):
         entered.set()
         release.wait(10)
         return base.stub_extract(reply, users)

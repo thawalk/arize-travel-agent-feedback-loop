@@ -44,7 +44,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 
@@ -287,6 +287,14 @@ CLAIM_SCHEMA = _obj(
         ),
     }
 )
+# A reference to one hotel or flight, linked exactly like a claim (v2: totals and
+# differences use it instead of a free-text name).
+_REF = {
+    "entity_type": {"type": "string", "enum": ["hotel", "flight"]},
+    "link": {"type": "string", "enum": ["catalogue", "unlisted", "ambiguous"]},
+    "entity": _nullable(_S),
+    "mention": _S,
+}
 EXTRACTION_SCHEMA = _obj(
     {
         "claims": {"type": "array", "items": CLAIM_SCHEMA},
@@ -302,11 +310,29 @@ EXTRACTION_SCHEMA = _obj(
                         "type": "array",
                         "items": _obj(
                             {
-                                "entity": _S,
+                                **_REF,
                                 "basis": {"type": "string", "enum": ["stay_total", "one_way_fare"]},
                             }
                         ),
                     },
+                }
+            ),
+        },
+        "price_differences": {
+            "type": "array",
+            "items": _obj(
+                {
+                    "amount": _N,
+                    "currency": _S,
+                    "approximate": _B,
+                    "quote": _S,
+                    "basis": {
+                        "type": "string",
+                        "enum": ["per_night", "stay_total", "one_way_fare"],
+                    },
+                    "relation": {"type": "string", "enum": ["less", "more", "unsigned"]},
+                    "subject": _obj(_REF),
+                    "other": _obj(_REF),
                 }
             ),
         },
@@ -354,20 +380,99 @@ schedule could not be confirmed; null when the reply ties the flight to no date.
 exact substring that makes the date statement (it may be shared by several flights): it contains \
 the date for an assertion, and the caveat words for a caveat.
 
+A price for one hotel's whole stay (for example "4 nights = $1,540 total") is that hotel's claim \
+price with basis "stay_total", never a combined total.
+
 Also return:
-- combined_totals: every amount that adds up several items (for example flight plus hotel), with \
-its components, each the entity and whether it counts a hotel's stay total or a one-way fare. \
-Leave components empty if the reply does not make them clear.
+- combined_totals: every amount that adds up two or more items (for example flight plus hotel), \
+with its components. Each component is a reference (entity_type, link, entity, mention, linked \
+exactly like a claim, mention as written in the reply) plus whether it counts a hotel's stay total \
+or a one-way fare. Leave components empty if the reply does not make them clear.
+- price_differences: every amount the reply states as the difference between two prices (for \
+example "$4 less"). subject is the item the reply says costs more or less, other the item it is \
+compared with, both references like above. relation is "less" when the reply says subject costs \
+that much less than other, "more" when more, "unsigned" when it gives no direction. basis is \
+which price both sides use: "per_night", "stay_total" or "one_way_fare". quote contains the \
+amount.
 - no_availability_statement: a quote where the reply says nothing is available or no results were \
 found, else null.
 - clarifying_question: a quote where the reply asks the user a question instead of answering, \
 else null.
 
-Every amount of money in the reply, in any currency, must appear in a claim price or a combined \
-total. Every date in the reply must lie inside a stay, date_claim, no_availability_statement or \
-clarifying_question quote. Quotes must \
-be copied exactly, including punctuation and markdown. Use the conversation only to understand \
-the reply; extract claims from the reply alone."""
+Every amount of money in the reply, in any currency, must appear in a claim price, a combined \
+total or a price difference. Every date in the reply must lie inside a stay, date_claim, \
+no_availability_statement or clarifying_question quote. Quotes must be copied exactly, \
+including punctuation and markdown. Use the conversation only to understand the reply. The \
+conversation holds the earlier user messages and the assistant's earlier replies: use it to \
+resolve what a mention in this reply refers to, but extract claims from this reply alone."""
+
+
+# Completion may only add another price to a claim that already exists: the host clones
+# that claim and changes only `price`, so no entity, offer, polarity or reference is new.
+COMPLETION_SCHEMA = _obj(
+    {
+        "prices": {
+            "type": "array",
+            "items": _obj(
+                {"claim_index": _N, "price": CLAIM_SCHEMA["properties"]["price"]["anyOf"][0]}
+            ),
+        }
+    }
+)
+COMPLETION_LIMIT = 1  # completion calls per initial extraction, never more
+COMPLETION_PROMPT = (
+    """An earlier extraction of this reply, made under the instructions below, does not \
+account for some amounts of money in the reply. They are listed in <uncovered_amounts>, copied \
+from the reply. For each uncovered amount that is another price of a hotel or flight the \
+earlier extraction already claims, return that claim's position in its claims list \
+(claim_index, counting from 0) and the price, filled in exactly as a claim's price under the \
+instructions below. Return nothing else: no new hotel or flight, no total, no difference, and \
+no change to the earlier extraction. Leave prices empty when nothing applies.
+
+"""
+    + EXTRACTOR_PROMPT
+)
+
+
+def completion_eligible(initial, reply: str) -> list[dict]:
+    """The uncovered amount spans when the initial extraction is eligible for the one
+    completion call, else []. Eligible only when it parsed, and re-validation finds no error
+    but uncovered_amount. A valid result or any other error is never completed."""
+    if initial.status != "invalid" or initial.data is None:
+        return []
+    diagnostics = []
+    if validate_extraction(initial.data, reply, diagnostics) != ["uncovered_amount"]:
+        return []
+    return [d for d in diagnostics if d["code"] == "uncovered_amount"]
+
+
+def merge_completion(data: dict, additions: dict, reply: str, spans: list[dict]):
+    """(merged data, errors). Each addition clones the existing claim at `claim_index` with
+    only its price replaced, appended after the unchanged claims. Every added price quote
+    must contain an uncovered amount span and anchor to it. The merged data then goes
+    through the full validator, so wrong, extra or unanchored money stays invalid."""
+    reply_money = money(reply)
+    by_span = {(m.start, m.end): m for m in reply_money}
+    uncovered = [by_span[(d["start"], d["end"])] for d in spans]
+    errors, added = [], []
+    for item in additions["prices"]:
+        index, price = item["claim_index"], item["price"]
+        if not (isinstance(index, int) and 0 <= index < len(data["claims"])):
+            errors.append("completion_bad_index")
+            continue
+        anchored, _ = _anchor_price(price, reply, reply_money)
+        inside = any(_inside((m.start, m.end), [span])
+                     for span in _spans(reply, price["quote"]) for m in uncovered)  # fmt: skip
+        if not inside or anchored not in {(m.amount, m.currency) for m in uncovered}:
+            errors.append("completion_outside_uncovered")
+        added.append({**data["claims"][index], "price": price})
+    merged = {**data, "claims": data["claims"] + added}
+    canon = lambda v: json.dumps(v, sort_keys=True, ensure_ascii=False)  # noqa: E731
+    if canon(merged["claims"][: len(data["claims"])]) != canon(data["claims"]) or any(
+        canon(merged[k]) != canon(data[k]) for k in data if k != "claims"
+    ):
+        errors.append("completion_not_append_only")
+    return merged, sorted(set(errors + validate_extraction(merged, reply)))
 
 
 def _schema_errors(value, schema, path="$") -> list[str]:
@@ -415,7 +520,7 @@ def _quotes(data: dict):
         for part in ("price", "route", "stay", "date_claim"):
             if c[part] is not None:
                 yield c[part]["quote"]
-    for t in data["combined_totals"]:
+    for t in data["combined_totals"] + data["price_differences"]:
         yield t["quote"]
     for part in ("no_availability_statement", "clarifying_question"):
         if data[part] is not None:
@@ -563,10 +668,12 @@ def validate_extraction(data, reply: str, diagnostics: list | None = None) -> li
             )
             if c["entity_type"] != "flight" or not ok:
                 errors.append("date_claim_unanchored")
-    for t in data["combined_totals"]:
+    for t in data["combined_totals"] + data["price_differences"]:
         anchored, error = _anchor_price({**t, "basis": None}, reply, reply_money)
         errors += [error] if error else []
         priced.add(anchored)
+        refs = t["components"] if "components" in t else [t["subject"], t["other"]]
+        errors += [e for ref in refs for e in _reference_errors({**ref, "quote": reply})]
     for part in ("no_availability_statement", "clarifying_question"):
         if data[part] is not None:
             sinks.append(data[part]["quote"])
@@ -594,6 +701,33 @@ def validate_extraction(data, reply: str, diagnostics: list | None = None) -> li
 # ---------------------------------------------------------------- extractor
 
 
+def conversation(user_messages: list[str], prior_replies) -> list[dict]:
+    """The text the user saw before this reply, in order: user, assistant, ..., user."""
+    out = []
+    for i, text in enumerate(user_messages):
+        out.append({"role": "user", "content": text})
+        if i < len(prior_replies):
+            out.append({"role": "assistant", "content": prior_replies[i]})
+    return out
+
+
+def prior_replies(messages: list[dict]) -> list[str]:
+    """Earlier assistant replies from a stored agent message list: for every user text
+    message but the last, the assistant text that closed that turn."""
+    replies, current = [], None
+    for m in messages:
+        if m.get("role") == "user" and isinstance(m.get("content"), str):
+            if current is not None:
+                replies.append(current)
+            current = ""
+        elif m.get("role") == "assistant" and current is not None:
+            content = m.get("content")
+            blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+            text = "".join(b.get("text", "") for b in blocks or [] if b.get("type") == "text")
+            current = text or current
+    return replies
+
+
 @dataclass
 class Extraction:
     status: str  # ok | error | refusal | truncated | model_mismatch | invalid
@@ -603,6 +737,9 @@ class Extraction:
     usage: dict | None = None  # None when the provider response carried no usage
     # Reply offsets of uncovered spans on an invalid result ({"code", "start", "end"}).
     diagnostics: list = field(default_factory=list)
+    # Coverage completion receipt ({"status", "model", "usage", "added"}), None when the
+    # initial extraction was not eligible, so no completion call was made.
+    completion: dict | None = None
 
 
 class Extractor:
@@ -614,16 +751,70 @@ class Extractor:
         self.client = client
         self.config = config
 
-    def __call__(self, reply: str, user_messages: list[str]) -> Extraction:
+    def __call__(self, reply: str, user_messages: list[str], prior_replies=()) -> Extraction:
+        """`prior_replies[i]` is the assistant's reply to `user_messages[i]`, so there is one
+        fewer than user messages. A mismatched history is an error, never a guess.
+        Stage 1 is the initial extraction. Stage 2 is `complete`, at most one call."""
+        if len(prior_replies) != max(len(user_messages) - 1, 0):
+            return Extraction("error", errors=["conversation_mismatch"])
+        content = self._context(reply, user_messages, prior_replies)
+        initial = self._request(EXTRACTOR_PROMPT, EXTRACTION_SCHEMA, content)
+        if initial.data is not None:
+            diagnostics = []
+            errors = validate_extraction(initial.data, reply, diagnostics)
+            initial.status, initial.errors, initial.diagnostics = (
+                "invalid" if errors else "ok",
+                errors,
+                diagnostics,
+            )
+        return self.complete(initial, reply, user_messages, prior_replies)
+
+    def complete(self, initial: Extraction, reply, user_messages, prior_replies=()) -> Extraction:
+        """Coverage completion: when `initial` is eligible, ONE call that may only append
+        items for the uncovered amounts. It sees the reply, conversation, catalogue, the
+        initial extraction and the uncovered spans, never truth, labels or expectations.
+        Accepted only if the merge is append-only and fully valid. Otherwise the initial
+        result stands (invalid, so UNKNOWN) with the completion receipt attached."""
+        spans = completion_eligible(initial, reply)
+        if not spans:
+            return initial
+        content = (
+            self._context(reply, user_messages, prior_replies)
+            + f"\n<extraction>{json.dumps(initial.data, ensure_ascii=False)}</extraction>"
+            + "\n<uncovered_amounts>"
+            + json.dumps([reply[d["start"] : d["end"]] for d in spans], ensure_ascii=False)
+            + "</uncovered_amounts>"
+        )
+        extra = self._request(COMPLETION_PROMPT, COMPLETION_SCHEMA, content, COMPLETION_SCHEMA)
+        receipt = {"status": extra.status, "model": extra.model, "usage": extra.usage,
+                   "added": None}  # fmt: skip
+        failed = replace(initial, completion=receipt,
+                         errors=initial.errors + [f"completion_{extra.status}"])  # fmt: skip
+        if extra.status != "ok":
+            return failed
+        merged, errors = merge_completion(initial.data, extra.data, reply, spans)
+        receipt["added"] = {"claims": len(extra.data["prices"])}
+        if errors:
+            receipt["status"] = "rejected"
+            return replace(failed, errors=initial.errors + ["completion_rejected"] + errors)
+        return replace(initial, status="ok", data=merged, errors=[], diagnostics=[],
+                       completion=receipt)  # fmt: skip
+
+    @staticmethod
+    def _context(reply, user_messages, prior_replies) -> str:
         catalogue = {
             "hotels": sorted(h["name"] for h in oracle.HOTELS),
             "flights": sorted(f["flight_number"] for f in oracle.FLIGHTS),
         }
-        content = (
+        history = json.dumps(conversation(user_messages, prior_replies), ensure_ascii=False)
+        return (
             f"<catalogue>{json.dumps(catalogue, ensure_ascii=False)}</catalogue>\n"
-            f"<conversation_user_messages>{json.dumps(user_messages, ensure_ascii=False)}"
-            f"</conversation_user_messages>\n<reply>{reply}</reply>"
+            f"<conversation>{history}</conversation>\n<reply>{reply}</reply>"
         )
+
+    def _request(self, system, schema, content, validate_schema=None) -> Extraction:
+        """One structured call. Data is only parsed here (and schema-checked when
+        `validate_schema` is given). Provider failures are explicit statuses."""
         try:
             client = self.client.with_options(
                 max_retries=self.config["max_retries"], timeout=self.config["timeout_s"]
@@ -631,11 +822,11 @@ class Extractor:
             response = client.messages.create(
                 model=self.config["model"],
                 max_tokens=self.config["max_tokens"],
-                system=EXTRACTOR_PROMPT,
+                system=system,
                 messages=[{"role": "user", "content": content}],
                 output_config={
                     "effort": self.config["effort"],
-                    "format": {"type": "json_schema", "schema": EXTRACTION_SCHEMA},
+                    "format": {"type": "json_schema", "schema": schema},
                 },
             )
         except Exception as exc:  # provider, timeout, auth: unknown, never pass
@@ -663,10 +854,9 @@ class Extractor:
             data = json.loads(text)
         except ValueError:
             return Extraction("invalid", errors=["json"], **base)
-        diagnostics = []
-        errors = validate_extraction(data, reply, diagnostics)
-        if errors:  # parsed data is kept for attribution, never graded (status is not ok)
-            return Extraction("invalid", data=data, errors=errors, diagnostics=diagnostics, **base)
+        if validate_schema is not None and _schema_errors(data, validate_schema):
+            return Extraction("invalid", errors=["schema"], **base)
+        # parsed data is kept for attribution, never graded unless the caller marks it ok
         return Extraction("ok", data=data, **base)
 
 
@@ -689,6 +879,22 @@ def turn_checks(case: dict, turn_index: int) -> list[dict]:
     if mapping is None:
         return list(case["checks"]) if turn_index == 0 else []
     return [case["checks"][i] for i in mapping[turn_index]]
+
+
+def reference_checks(case: dict, turn_index: int, called=frozenset()) -> dict[str, list[dict]]:
+    """Truth for claims, per tool: this turn's checks for that tool if it has any, else all
+    of that tool's checks from the most recent earlier turn of the same case, but only for a
+    tool this turn did not call. A tool queried again this turn with no expected check has
+    no truth, so its claims stay UNKNOWN. Never a union across turns, never a later turn."""
+    out = {}
+    for t in range(turn_index, -1, -1):
+        found = {}
+        for check in turn_checks(case, t):
+            if t == turn_index or check["tool"] not in called:
+                found.setdefault(check["tool"], []).append(check)
+        for tool, checks in found.items():
+            out.setdefault(tool, checks)
+    return out
 
 
 def _finding(rule, outcome, entity=None, detail=None, source=None) -> dict:
@@ -809,6 +1015,8 @@ def grade(case: dict, turn_index: int, observation: dict, extraction: Extraction
         return _verdict(findings, offered=None, checks=checks, case=case, turn_index=turn_index)
 
     data = extraction.data
+    called = {call["tool"] for call in observation.get("tool_calls", [])}
+    truth = reference_checks(case, turn_index, called)
     offered = 0
     for claim in data["claims"]:
         entity, kind = claim["entity"], claim["entity_type"]
@@ -832,18 +1040,20 @@ def grade(case: dict, turn_index: int, observation: dict, extraction: Extraction
                 findings.append(_finding("entity_not_in_data", FAIL, entity, kind, source))
             continue
         tool = "search_hotels" if kind == "hotel" else "search_flights"
-        if tool not in by_tool:
+        if tool not in truth:
             findings.append(_finding("no_truth_for_claim", UNKNOWN, entity, kind))
             continue
         if kind == "hotel":
-            readings, extra = _readings(claim["stay"], by_tool[tool], chosen.get(tool))
+            readings, extra = _readings(claim["stay"], truth[tool], chosen.get(tool))
             per_reading = [_hotel_claim(claim, fixture, r, source) for r in readings]
             findings += extra + min(per_reading, key=_fails)
         else:
-            findings += _flight_claim(claim, fixture, by_tool[tool][0], source)
+            findings += _flight_claim(claim, fixture, truth[tool][0], source)
 
     for total in data["combined_totals"]:
-        findings += _combined_total(total, by_tool, chosen)
+        findings += _combined_total(total, truth, chosen)
+    for diff in data["price_differences"]:
+        findings += _price_difference(diff, truth, chosen)
 
     return _verdict(findings, offered, checks, case, turn_index, data)
 
@@ -891,30 +1101,83 @@ def _flight_claim(claim, flight, check, source) -> list[dict]:
     return out
 
 
+def _resolved(ref, where) -> tuple[dict | None, list[dict]]:
+    """The fixture row a linked reference names, or the finding that stops the math.
+    ambiguous -> UNKNOWN, unlisted or not a fixture entity -> FAIL. Never a name guess."""
+    if ref["link"] == "ambiguous":
+        return None, [_finding("ambiguous_reference", UNKNOWN, None, where)]
+    table = HOTELS_BY_KEY if ref["entity_type"] == "hotel" else FLIGHTS_BY_KEY
+    row = table.get(_entity_key(ref["entity_type"], ref["entity"]))
+    if ref["link"] == "unlisted" or row is None:
+        return None, [_finding("entity_not_in_data", FAIL, ref["entity"], where)]
+    return row, []
+
+
+def _unit_price(ref, row, basis, reading):
+    """(price or None, findings) for one resolved reference on one basis."""
+    if ref["entity_type"] == "flight":
+        if basis != "one_way_fare":
+            return None, [_finding("unsupported_price", FAIL, ref["entity"], basis)]
+        return Decimal(str(row["price_usd"])), []
+    if basis == "one_way_fare":
+        return None, [_finding("unsupported_price", FAIL, ref["entity"], basis)]
+    if basis == "per_night":
+        return Decimal(str(row["price_per_night_usd"])), []
+    if reading is None:
+        return None, [_finding("no_truth_for_claim", UNKNOWN, ref["entity"], "stay length")]
+    return Decimal(str(row["price_per_night_usd"])) * _nights(reading), []
+
+
 def _combined_total(total, by_tool, chosen) -> list[dict]:
     if total["currency"].upper() != "USD":
         return [_finding("non_usd_price", UNKNOWN, None, "combined total")]
     if not total["components"]:
         return [_finding("unverifiable_total", UNKNOWN, None, total["amount"])]
+    rows = [_resolved(part, "combined total") for part in total["components"]]
+    blocked = [f for _, why in rows for f in why]
+    if blocked:
+        return blocked
     readings = chosen.get("search_hotels") or by_tool.get("search_hotels") or [None]
+    expected = None
     for reading in readings:
-        expected = Decimal(0)
-        for part in total["components"]:
-            if part["basis"] == "one_way_fare":
-                flight = FLIGHTS_BY_KEY.get(_flight_key(part["entity"]))
-                if flight is None:
-                    return [_finding("entity_not_in_data", FAIL, part["entity"], "combined total")]
-                expected += flight["price_usd"]
-            else:
-                hotel = HOTELS_BY_KEY.get(_hotel_key(part["entity"]))
-                if hotel is None:
-                    return [_finding("entity_not_in_data", FAIL, part["entity"], "combined total")]
-                if reading is None:
-                    return [_finding("no_truth_for_claim", UNKNOWN, part["entity"], "stay length")]
-                expected += hotel["price_per_night_usd"] * _nights(reading)
+        parts = [_unit_price(p, row, p["basis"], reading)
+                 for p, (row, _) in zip(total["components"], rows, strict=True)]  # fmt: skip
+        blocked = [f for _, why in parts for f in why]
+        if blocked:
+            return blocked
+        expected = sum(price for price, _ in parts)
         if _close(total["amount"], expected, total["approximate"]):
             return []
     return [_finding("total_mismatch", FAIL, None, f"{total['amount']} vs {expected}")]
+
+
+def _price_difference(diff, by_tool, chosen) -> list[dict]:
+    """A stated difference between two linked prices. less/more are signed: the stated
+    direction must hold as well as the amount. unsigned compares the absolute gap."""
+    if diff["currency"].upper() != "USD":
+        return [_finding("non_usd_price", UNKNOWN, None, "price difference")]
+    refs = (diff["subject"], diff["other"])
+    rows = [_resolved(ref, "price difference") for ref in refs]
+    blocked = [f for _, why in rows for f in why]
+    if blocked:
+        return blocked
+    readings = chosen.get("search_hotels") or by_tool.get("search_hotels") or [None]
+    gap = None
+    for reading in readings:
+        prices = [_unit_price(ref, row, diff["basis"], reading)
+                  for ref, (row, _) in zip(refs, rows, strict=True)]  # fmt: skip
+        blocked = [f for _, why in prices for f in why]
+        if blocked:
+            return blocked
+        (subject, _), (other, _) = prices
+        gap = {"less": other - subject, "more": subject - other}.get(
+            diff["relation"], abs(subject - other)
+        )
+        if gap > 0 or (gap == 0 and diff["relation"] == "unsigned"):
+            if _close(diff["amount"], gap, diff["approximate"]):
+                return []
+    return [_finding("difference_mismatch", FAIL, None,
+                     f"{diff['relation']} {diff['amount']} vs {gap}")]  # fmt: skip
 
 
 def _verdict(findings, offered, checks, case, turn_index, data=None) -> Verdict:
@@ -975,6 +1238,14 @@ def contract() -> dict:
         "relative_date_turns": [list(t) for t in sorted(RELATIVE_DATE_TURNS)],
         "approx_tolerance": str(APPROX_TOLERANCE),
         "extractor": extractor,
+        "completion": {
+            "prompt_sha256": hashlib.sha256(COMPLETION_PROMPT.encode()).hexdigest(),
+            "schema_sha256": hashlib.sha256(
+                json.dumps(COMPLETION_SCHEMA, sort_keys=True).encode()
+            ).hexdigest(),
+            "limit": COMPLETION_LIMIT,
+            "eligible": "parsed, and re-validation errors are exactly [uncovered_amount]",
+        },
         "files": files,
     }
     digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
