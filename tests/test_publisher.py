@@ -446,7 +446,8 @@ def test_g10_target_flows_from_the_verdict_through_dispatch_and_workflow_to_the_
     assert inputs["target_case"] == "G10"
 
     wf = yaml.safe_load(WORKFLOW.read_text())
-    env = {name: inputs[re.fullmatch(r"\$\{\{ inputs\.(\w+) \}\}", ref).group(1)]
+    # The optional cached-evidence inputs are not dispatched, so GitHub gives their "" default.
+    env = {name: inputs.get(re.fullmatch(r"\$\{\{ inputs\.(\w+) \}\}", ref).group(1), "")
            for name, ref in wf["env"].items()}  # fmt: skip
     env |= {"GITHUB_SHA": base, "PATH": os.environ["PATH"]}
     steps = {s["name"]: s for s in wf["jobs"]["grade"]["steps"]}
@@ -503,14 +504,17 @@ def test_workflow_is_main_dispatch_only_least_privilege_and_pinned():
     wf = yaml.safe_load(text)
     assert list(wf[True]) == ["workflow_dispatch"]  # PyYAML reads `on:` as True
     inputs = wf[True]["workflow_dispatch"]["inputs"]
-    assert all(i["required"] is True and "default" not in i for i in inputs.values())
-    assert set(inputs) == set(publisher.DISPATCH_INPUTS)
+    optional = {"replay_run_id", "source_candidate_sha"}  # cached-evidence mode only
+    assert all(i["required"] is True and "default" not in i
+               for k, i in inputs.items() if k not in optional)  # fmt: skip
+    assert all(inputs[k]["required"] is False and inputs[k]["default"] == "" for k in optional)
+    assert set(inputs) == set(publisher.DISPATCH_INPUTS) | optional
     assert "pull_request" not in text
     assert wf["permissions"] == {}
     assert wf["run-name"] == "feedback-loop ${{ inputs.incident_id }} ${{ inputs.nonce }}"
     assert publisher.run_name("I-0001", NONCE) == "feedback-loop I-0001 " + NONCE
     grade, report = wf["jobs"]["grade"], wf["jobs"]["report"]
-    assert grade["permissions"] == {"contents": "read"}
+    assert grade["permissions"] == {"contents": "read", "actions": "read", "statuses": "read"}
     assert report["permissions"] == {"contents": "read", "statuses": "write",
                                      "pull-requests": "write"}  # fmt: skip
     for job in (grade, report):
@@ -524,5 +528,10 @@ def test_workflow_is_main_dispatch_only_least_privilege_and_pinned():
     assert "secrets." not in json.dumps(report)
     secret_steps = [s["name"] for s in grade["steps"] if "secrets." in json.dumps(s)]
     assert secret_steps == ["Grade the candidate"]
+    steps = {s["name"]: s for s in grade["steps"]}
+    assert steps["Grade the candidate"]["if"] == "inputs.replay_run_id == ''"
+    replay = steps["Regrade the candidate from cached evidence"]
+    assert replay["if"] == "inputs.replay_run_id != ''" and "--live" not in replay["run"]
+    assert replay["env"]["GH_TOKEN"] == "${{ github.token }}"
     for forbidden in ("pr merge", "pr ready", "--approve", "pr review", "deployments"):
         assert forbidden not in text

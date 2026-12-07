@@ -58,6 +58,9 @@ HARNESS_FILES = (  # what decides a verdict, hashed into every result. Missing o
     "harness/toolbox/tool_server.py",
     "harness/toolbox/test_agent_contract.py",
     "scripts/grade_candidate.py",
+    "scripts/evidence_replay.py",  # cached-evidence mode, and the two modules it reuses
+    "scripts/report_repair_proposal.py",
+    "feedback_loop/publisher.py",
     "feedback_loop/grounding.py",
     "feedback_loop/oracle.py",
     "feedback_loop/records.py",
@@ -731,9 +734,12 @@ def validate(
     source_hash=None,
     sanitise=None,
     observe=None,
+    replay=None,
 ) -> dict:
     """One versioned verdict. Cheap gates run first and all their reasons are reported. The
-    sandbox and candidate runs happen only when every earlier gate passed."""
+    sandbox and candidate runs happen only when every earlier gate passed. `replay` (from
+    scripts/evidence_replay.prepare) adds its blocking reasons up front and its provenance
+    to the new verdict as mode cached_evidence. Every other gate is unchanged."""
     inv = inventory(base_root)
     source_hash = source_hash or repair_source_hash()
     reasons = check_proposal(proposal, patch, base_root, base_sha, source_hash)
@@ -747,6 +753,8 @@ def validate(
         reasons.append("inventory_empty_or_drifted")
     if target_case is None:
         reasons.append("target_case_missing")
+    if replay is not None:
+        reasons += replay["reasons"]
     reasons += [f"harness_incomplete:{p}" for p in harness_missing(base_root)]
     if not reasons:
         reasons += patch_paths(patch.decode("utf-8", "replace"), incident)
@@ -829,6 +837,8 @@ def validate(
         "usage": usage,
         "staff_detail": _sanitised(staff, sanitise),
     }
+    if replay is not None:  # fresh verdicts keep their exact shape
+        body.update({"mode": "cached_evidence", "provenance": replay["provenance"]})
     return seal(body, "verdict_sha256")
 
 
