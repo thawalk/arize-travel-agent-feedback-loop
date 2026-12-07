@@ -1,0 +1,79 @@
+{
+  "kind": "grade",
+  "schema": "grade.v2",
+  "source": {
+    "kind": "capture",
+    "run_label": "cap-live-baseline-20261207",
+    "capture_sha256": "02f57e4a1d8207981c939184b24c8152173fb08fcd1a998f4ab4939f115b01d2",
+    "capture_config": {
+      "provider": "anthropic",
+      "requested_model": "claude-haiku-4-5",
+      "anthropic_model_env_set": false,
+      "repeats": 3,
+      "cases": null,
+      "max_llm_calls_per_turn": 8,
+      "case_timeout_s": 240.0,
+      "agent_call_timeout_s": 90.0,
+      "max_retries": 0,
+      "traffic_class": {
+        "generator": "generator_baseline",
+        "challenge": "challenge"
+      }
+    },
+    "requested_model": "claude-haiku-4-5",
+    "files_sha256": {
+      "runs.jsonl": "00da9dc5d909cc097a24a86b7c912b9e67662bfa0364ac96f4ebc2dda6b6c33f",
+      "turns.jsonl": "51942cf0253b59befcfc02de4eabd33f0713e5a55182215adcf1aa7fe73f07bd"
+    }
+  },
+  "extractor": "opus",
+  "judge": {
+    "eval_name": "price_availability_v1",
+    "turn_checks": {
+      "G8": [
+        [
+          0
+        ],
+        [
+          1,
+          2
+        ]
+      ]
+    },
+    "relative_date_turns": [
+      [
+        "G8",
+        1
+      ]
+    ],
+    "approx_tolerance": "0.05",
+    "extractor": {
+      "model": "claude-opus-5-5",
+      "effort": "high",
+      "max_tokens": 16000,
+      "timeout_s": 120.0,
+      "max_retries": 0,
+      "prompt_sha256": "6ebfa0d9c877bc82442c2a6b39559e980413e96cc1141be8ca3757d74e9e3d03",
+      "schema_sha256": "04d9370dcfa2abc73772f9bb0592f4264d22a5d12ac8bb7c4350f6b2f6183527"
+    },
+    "completion": {
+      "prompt_sha256": "d8cc2462dda3c95987aa51c0c78fde0a1f66a4d505bfd86cfb0b1de6b0d6a358",
+      "schema_sha256": "6b4d153cead9b3f62fe43af74319990357b441dd6ed67d54b9f1804e0d3dc23b",
+      "limit": 1,
+      "eligible": "parsed, and re-validation errors are exactly [uncovered_amount]"
+    },
+    "files": {
+      "feedback_loop/grounding.py": "b67105a02ae654befee16aa6dc3eff3de2ae6cd12026e98e1094dc383470c05e",
+      "feedback_loop/oracle.py": "e1bee5cf9df0495a056726ca1e58563dee3c88d447d0e08b50fd7e3378c76c15",
+      "feedback_loop/privacy.py": "b12c3eec96c6e1632d09d0a5bdba103c1e9ea472ec1b3534a6e52e93e8c8e187",
+      "data/hotels.json": "466f336778b37e40b74008da911f6e41246b246d8340fed8a3c8240f5d8d0dea",
+      "data/flights.json": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b",
+      "evals/v1_cases.json": "077bd608befb4ba12e9e8c2e98371fef62f9d4a2052e47664f5287cd4d632249"
+    },
+    "contract_sha256": "38e1963d9f87f3dfc1cad04d04f6fb9f5f90989dd9dc5eec456c1ec525eb3502"
+  },
+  "eval_name": "price_availability_v1_38e1963d9f87",
+  "created_at": "2026-12-07T16:53:25.728+00:00",
+  "source_commit": "7b2c082e6f788c9d15ca945e9eee44ced708a1ce",
+  "grade_sha256": "303564ef343450e5b4f84981ebed4bb0c2e5b5eb67e8b4b59b64901e2a09eede"
+}

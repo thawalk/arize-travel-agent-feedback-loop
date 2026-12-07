@@ -1,3 +1,4 @@
+import pytest
 from openinference.semconv.trace import SpanAttributes as Attr
 
 import trace_probe
@@ -29,6 +30,25 @@ def test_live_refuses_without_credentials(monkeypatch, capsys):
         monkeypatch.delenv(name, raising=False)
     assert trace_probe.main(["--live"]) == 2
     assert "ARIZE_SPACE_ID, ARIZE_API_KEY" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag, expected", [([], "HTTP"), (["--transport", "grpc"], "GRPC")])
+def test_live_transport_reaches_register(monkeypatch, flag, expected):
+    from arize.otel import Endpoint, Transport
+    from openinference.instrumentation import TracerProvider
+
+    seen = {}
+
+    def fake_register(**kwargs):
+        seen.update(kwargs)
+        return TracerProvider()
+
+    monkeypatch.setattr("arize.otel.register", fake_register)
+    for name in trace_probe.LIVE_ENV:
+        monkeypatch.setenv(name, "dummy")
+    assert trace_probe.main(["--live", *flag]) == 3
+    assert seen["transport"] is Transport[expected]
+    assert seen["endpoint"] is Endpoint.ARIZE
 
 
 def test_live_never_reports_success_from_flush(monkeypatch, capsys):

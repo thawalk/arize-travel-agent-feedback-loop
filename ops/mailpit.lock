@@ -1,0 +1,4 @@
+# Generated from `docker image inspect axllent/mailpit:v1.34.1` on 2026-12-06T09:02:23Z
+image=axllent/mailpit:v1.34.1
+repo_digest=axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d
+image_id=sha256:c8123b249762298fd0eca57c8963a55b6560ddcd12fd3e6976adfbd4f4a4eae1

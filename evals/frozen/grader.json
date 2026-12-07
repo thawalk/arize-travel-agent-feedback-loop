@@ -1,0 +1,16 @@
+{
+  "kind": "frozen_grader",
+  "grader_version": "price_availability_v1@38e1963d9f87+contract.v2",
+  "rubric_sha256": "38e1963d9f87f3dfc1cad04d04f6fb9f5f90989dd9dc5eec456c1ec525eb3502",
+  "provider": "anthropic",
+  "agent_model": "claude-haiku-4-5",
+  "base_grades": {
+    "grade_sha256": "303564ef343450e5b4f84981ebed4bb0c2e5b5eb67e8b4b59b64901e2a09eede",
+    "source_commit": "7b2c082e6f788c9d15ca945e9eee44ced708a1ce",
+    "grades_jsonl_sha256": "ac3857c883250bd2a20d3b3b0045d51e77548ee7528fbd1b1a67bd5ac571068c"
+  },
+  "accepted_by": "Tharun (project operator, controlled-demo freeze authorized)",
+  "approval_scope": "controlled_demo",
+  "not": "project proxy approval for a controlled demo, not customer acceptance or validated judge accuracy",
+  "frozen_sha256": "18a0c4b50a3e375bf66160dec26553225a64b4aaf2bd4944f1935b02f392a5ae"
+}

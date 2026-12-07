@@ -1,0 +1,324 @@
+"""Trusted publisher protocol (plan D10, amended by the audit: CI is dispatched from main).
+
+The publisher acts only on a sealed ACCEPT verdict that matches the exact candidate
+commit, the current trusted harness and the pinned main SHA, so a stale verdict never
+publishes. It then resolves GitHub state before writing anything:
+
+| GitHub state                                   | Action                                  |
+|------------------------------------------------|-----------------------------------------|
+| An open PR whose body has the same fingerprint | Deduplicated: link it, publish nothing  |
+| Branch `repair/<id>` at the candidate SHA      | Resume: dispatch the workflow again     |
+| Branch at any other SHA                        | needs_human, nothing written            |
+| Neither                                        | Push the branch, then dispatch          |
+
+The workflow is always dispatched on `ref=main`, so the YAML that runs is protected
+main's. Candidate identity travels only as validated inputs. The workflow, not this
+module, posts the commit statuses and opens the draft PR as `github-actions[bot]`, so
+Tharun can review it. Nothing here approves, readies, merges or deploys.
+
+Dispatch acknowledgement: current REST docs describe a 200 body with `workflow_run_id`,
+and a 204 with no body has also been documented historically. A returned run ID is
+re-read and its identity checked. A 204 is correlated by a unique `run-name` nonce among
+dispatch runs on main created since the request, with a bounded poll. Exactly one
+matching run is required, otherwise the dispatch is not marked accepted.
+
+The credential is an explicit argument. This module never reads the Keychain, `gh`
+OAuth, the environment or any file for a token.
+"""
+
+import base64
+import datetime as dt
+import json
+import os
+import re
+import secrets
+import ssl
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from feedback_loop import candidate_grade as cg
+
+WORKFLOW_FILE = "feedback-loop.yml"
+WORKFLOW_PATH = f".github/workflows/{WORKFLOW_FILE}"
+API_VERSION = "2026-03-10"
+CA_FILE = "/opt/homebrew/etc/openssl@3/cert.pem"
+DISPATCH_INPUTS = ("incident_id", "candidate_sha", "base_sha", "patch_sha256", "verdict_sha256",
+                   "fingerprint", "nonce", "target_case")  # fmt: skip
+_NONCE = re.compile(r"[0-9a-f]{16}")
+_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
+_SHA1 = re.compile(r"[0-9a-f]{40}")
+
+
+def run_name(incident_id: str, nonce: str) -> str:
+    """Must equal the workflow's `run-name` expression for the same inputs."""
+    return f"feedback-loop {incident_id} {nonce}"
+
+
+def branch_for(incident_id: str) -> str:
+    cg.regression_path(incident_id)  # validates the incident ID shape
+    return f"repair/{incident_id}"
+
+
+def candidate_matches(root: Path, base_sha: str, candidate_sha: str, patch: bytes) -> list[str]:
+    """The candidate commit must be one commit on base whose tree equals base + patch."""
+    parent = subprocess.run(["git", "-C", str(root), "rev-parse", f"{candidate_sha}^"],
+                            capture_output=True, text=True, check=False)  # fmt: skip
+    if parent.returncode != 0 or parent.stdout.strip() != base_sha:
+        return ["candidate_parent_is_not_base"]
+    with tempfile.TemporaryDirectory() as tmp:
+        expected, actual = Path(tmp, "expected"), Path(tmp, "actual")
+        expected.mkdir()
+        actual.mkdir()
+        reasons = cg.apply_patch(root, base_sha, patch, expected)
+        reasons += cg.apply_patch(root, candidate_sha, b"", actual)
+        if reasons:
+            return reasons
+
+        def files(r):
+            return {str(p.relative_to(r)): (p.read_bytes(), p.stat().st_mode & 0o777,
+                                            p.is_symlink())
+                    for p in r.rglob("*") if p.is_file() or p.is_symlink()}  # fmt: skip
+
+        return [] if files(expected) == files(actual) else ["candidate_tree_differs_from_patch"]
+
+
+def preconditions(verdict: dict, *, candidate_sha: str, main_sha: str, patch: bytes,
+                  fingerprint: str, root: Path = cg.ROOT) -> list[str]:  # fmt: skip
+    body = cg.unsealed(verdict, "verdict_sha256", "candidate_verdict")
+    if body is None:
+        return ["verdict_seal_invalid"]
+    reasons = []
+    if body.get("verdict") != "ACCEPT" or body.get("blocking_reasons") != []:
+        reasons.append("verdict_not_accept")
+    if body.get("grade_version") != cg.GRADE_VERSION:
+        reasons.append("verdict_grade_version_stale")
+    target = body.get("target_case")
+    if cg.inventory(root).get(target, {}).get("split") != "dev":
+        reasons.append("verdict_target_not_a_dev_case")
+    elif body.get("per_case", {}).get(target, {}).get("candidate", {}).get("passes") != cg.REPEATS:
+        reasons.append("verdict_target_not_fixed")
+    if body.get("invariants") != {
+        **(body.get("invariants") or {}),
+        "status": "passed",
+        "policy_sha256": cg.boundary_policy()["policy_sha256"],
+    }:
+        reasons.append("verdict_invariants_not_passed")  # fmt: skip
+    coverage = body.get("coverage") or {}
+    if (
+        coverage.get("rule") != cg.COVERAGE_RULE
+        or coverage.get("base_complete") is not True
+        or coverage.get("candidate_complete") is not True
+    ):
+        reasons.append("verdict_coverage_incomplete")  # fmt: skip
+    if body["base_sha"] != main_sha:
+        reasons.append("verdict_base_is_not_pinned_main")
+    if body["harness_sha256"] != cg.harness_sha256(root):
+        reasons.append("verdict_harness_stale")
+    if body["patch_sha256"] != cg.sha256(patch):
+        reasons.append("verdict_patch_mismatch")
+    if not _SHA1.fullmatch(candidate_sha) or not _SHA1.fullmatch(main_sha):
+        reasons.append("sha_invalid")
+    if not _FINGERPRINT.fullmatch(fingerprint):
+        reasons.append("fingerprint_invalid")
+    if not reasons:
+        reasons += candidate_matches(root, main_sha, candidate_sha, patch)
+    return reasons
+
+
+def _run_identity(run: dict, main_sha: str, name: str) -> list[str]:
+    reasons = []
+    if (run.get("path") or "").split("@")[0] != WORKFLOW_PATH:
+        reasons.append("run_wrong_workflow")
+    if run.get("head_sha") != main_sha or run.get("head_branch") != "main":
+        reasons.append("run_not_on_pinned_main")
+    if run.get("event") != "workflow_dispatch":
+        reasons.append("run_wrong_event")
+    if run.get("display_title") != name:
+        reasons.append("run_name_mismatch")
+    return reasons
+
+
+def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_s=10.0,
+                           sleep=time.sleep, now=None) -> dict:  # fmt: skip
+    name = run_name(inputs["incident_id"], inputs["nonce"])
+    since = (now or dt.datetime.now(dt.UTC)) - dt.timedelta(seconds=60)
+    code, body = gh.dispatch(WORKFLOW_FILE, "main", inputs)
+    if code == 200 and isinstance((body or {}).get("workflow_run_id"), int):
+        run = gh.get_run(body["workflow_run_id"])
+        bad = _run_identity(run, main_sha, name)
+        if bad:
+            return {"status": "needs_human", "reasons": bad, "run_id": run.get("id")}
+        return {"status": "dispatched", "run_id": run["id"], "run_url": run.get("html_url"),
+                "ack": 200}  # fmt: skip
+    if code != 204:
+        return {"status": "failed", "reasons": [f"dispatch_rejected:{code}"]}
+    for attempt in range(attempts):
+        runs = [r for r in gh.list_runs(WORKFLOW_FILE, since) if r.get("display_title") == name]
+        if len(runs) > 1:
+            return {"status": "needs_human", "reasons": ["run_correlation_ambiguous"]}
+        if runs:
+            bad = _run_identity(runs[0], main_sha, name)
+            if bad:
+                return {"status": "needs_human", "reasons": bad, "run_id": runs[0].get("id")}
+            return {"status": "dispatched", "run_id": runs[0]["id"],
+                    "run_url": runs[0].get("html_url"), "ack": 204}  # fmt: skip
+        if attempt + 1 < attempts:
+            sleep(wait_s)
+    return {"status": "failed", "reasons": ["run_not_found_after_dispatch"]}
+
+
+def publish(verdict: dict, gh, *, candidate_sha: str, main_sha: str, patch: bytes,
+            fingerprint: str, root: Path = cg.ROOT, nonce: str | None = None,
+            **correlate) -> dict:  # fmt: skip
+    """Push (if needed) and dispatch. Returns a result for the caller's publish job."""
+    reasons = preconditions(verdict, candidate_sha=candidate_sha, main_sha=main_sha,
+                            patch=patch, fingerprint=fingerprint, root=root)  # fmt: skip
+    if reasons:
+        return {"status": "blocked", "reasons": reasons}
+    incident = verdict["incident_id"]
+    branch = branch_for(incident)
+    for pr in gh.open_prs():
+        if f"fingerprint: {fingerprint}" in (pr.get("body") or ""):
+            return {"status": "deduplicated", "pr_url": pr.get("html_url")}
+    at = gh.branch_sha(branch)
+    if at is not None and at != candidate_sha:
+        return {"status": "needs_human", "reasons": ["branch_at_unexpected_sha"]}
+    if at is None:
+        gh.push_branch(branch, candidate_sha)
+        if gh.branch_sha(branch) != candidate_sha:
+            return {"status": "needs_human", "reasons": ["branch_after_push_unexpected"]}
+    nonce = nonce or secrets.token_hex(8)
+    if not _NONCE.fullmatch(nonce):
+        return {"status": "blocked", "reasons": ["nonce_invalid"]}
+    inputs = {
+        "incident_id": incident,
+        "candidate_sha": candidate_sha,
+        "base_sha": main_sha,
+        "patch_sha256": verdict["patch_sha256"],
+        "verdict_sha256": verdict["verdict_sha256"],
+        "fingerprint": fingerprint,
+        "nonce": nonce,
+        "target_case": verdict["target_case"],  # bound to the sealed verdict, never defaulted
+    }
+    result = dispatch_and_correlate(gh, inputs, main_sha, **correlate)
+    return {**result, "branch": branch, "candidate_sha": candidate_sha, "inputs": inputs}
+
+
+class RestGitHub:
+    """Real adapter, NOT exercised: no publisher credential is provisioned. TLS and hostname
+    verification stay on with the fixed CA bundle. The token is held in memory only."""
+
+    def __init__(self, owner: str, repo: str, token: str, *, root: Path = cg.ROOT,
+                 cafile: str = CA_FILE):  # fmt: skip
+        for v in (owner, repo):
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", v):
+                raise ValueError("owner and repo must be plain GitHub names")
+        if not token:
+            raise ValueError("publisher token is required")
+        self.base = f"https://api.github.com/repos/{owner}/{repo}"
+        self.remote = f"https://github.com/{owner}/{repo}.git"
+        self._token, self.root = token, root
+        self._tls = ssl.create_default_context(cafile=cafile)
+
+    def _call(self, method: str, path: str, body: dict | None = None):
+        req = urllib.request.Request(
+            self.base + path,
+            method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self._token}",
+                "X-GitHub-Api-Version": API_VERSION,
+                "User-Agent": "feedback-loop-publisher",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, context=self._tls, timeout=30) as resp:
+                raw = resp.read()
+                return resp.status, json.loads(raw) if raw else None
+        except urllib.error.HTTPError as exc:  # status only, never headers or token
+            return exc.code, None
+
+    def branch_sha(self, branch: str) -> str | None:
+        code, body = self._call("GET", f"/git/ref/heads/{branch}")
+        if code == 404:
+            return None
+        if code != 200:
+            raise RuntimeError(f"branch lookup HTTP {code}")
+        return body["object"]["sha"]
+
+    def open_prs(self) -> list[dict]:
+        out = []
+        for page in range(1, 11):  # ponytail: 1000 open PRs cap, search API if ever exceeded
+            code, body = self._call("GET", f"/pulls?state=open&per_page=100&page={page}")
+            if code != 200:
+                raise RuntimeError(f"PR list HTTP {code}")
+            out += body
+            if len(body) < 100:
+                return out
+        raise RuntimeError("too many open PRs to resolve fingerprint safely")
+
+    def push_branch(self, branch: str, sha: str) -> None:
+        auth = base64.b64encode(f"x-access-token:{self._token}".encode()).decode()
+        env = {  # header in process env, never argv, files or git config
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": tempfile.gettempdir(),
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {auth}",
+            "GIT_CONFIG_KEY_1": "http.sslCAInfo",
+            "GIT_CONFIG_VALUE_1": CA_FILE,
+        }
+        done = subprocess.run(
+            ["git", "-C", str(self.root), "push", "--no-verify", self.remote,
+             f"{sha}:refs/heads/{branch}"],
+            env=env, capture_output=True, check=False,
+        )  # fmt: skip
+        if done.returncode != 0:
+            raise RuntimeError(f"push failed with exit {done.returncode}")
+
+    def dispatch(self, workflow: str, ref: str, inputs: dict):
+        return self._call("POST", f"/actions/workflows/{workflow}/dispatches",
+                          {"ref": ref, "inputs": inputs})  # fmt: skip
+
+    def get_run(self, run_id: int) -> dict:
+        code, body = self._call("GET", f"/actions/runs/{int(run_id)}")
+        if code != 200:
+            raise RuntimeError(f"run lookup HTTP {code}")
+        return body
+
+    def list_runs(self, workflow: str, since: dt.datetime) -> list[dict]:
+        created = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+        code, body = self._call(
+            "GET",
+            f"/actions/workflows/{workflow}/runs?event=workflow_dispatch&branch=main"
+            f"&created=%3E%3D{created}&per_page=100",
+        )
+        if code != 200:
+            raise RuntimeError(f"run list HTTP {code}")
+        return body["workflow_runs"]
+
+    def preflight(self) -> dict:
+        """Read-only account gates. Records the HTTP status, mutates nothing."""
+        checks = {
+            "workflow_permissions": "/actions/permissions/workflow",
+            "main_protection": "/branches/main/protection",
+            "main_rules": "/rules/branches/main",
+            "workflow_on_main": f"/actions/workflows/{WORKFLOW_FILE}",
+        }
+        out = {}
+        for name, path in checks.items():
+            code, body = self._call("GET", path)
+            out[name] = {"http": code}
+            if name == "workflow_permissions" and code == 200:
+                out[name]["can_approve_pull_request_reviews"] = body.get(
+                    "can_approve_pull_request_reviews"
+                )
+        return out
