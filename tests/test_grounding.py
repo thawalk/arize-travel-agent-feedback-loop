@@ -62,6 +62,7 @@ def extraction(reply, *claims, no_data=None):
     data = {
         "claims": list(claims),
         "combined_totals": [],
+        "price_differences": [],
         "no_availability_statement": None if no_data is None else {"quote": no_data},
         "clarifying_question": None,
     }
@@ -215,7 +216,8 @@ ANCHORING = [
 @pytest.mark.parametrize("row", ANCHORING, ids=[r[0] for r in ANCHORING])
 def test_anchored_provenance_never_lets_an_unsupported_value_pass(row):
     _, case_id, reply, claims, label, expected = row
-    data = {"claims": claims, "combined_totals": [], "no_availability_statement": None,
+    data = {"claims": claims, "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
             "clarifying_question": None}  # fmt: skip
     errors = g.validate_extraction(data, reply)
     ex = g.Extraction("invalid", errors=errors) if errors else g.Extraction("ok", data=data)
@@ -239,7 +241,8 @@ def test_unclassifiable_or_failed_extraction_is_unknown_never_pass():
 def test_validator_rejects_missing_or_unprovenanced_evidence():
     reply = "Hotel Lumière is $385 and Le Marais Boutique is available too."
     only_one = {"claims": [claim("Hotel Lumière", "Hotel Lumière", price=385)],
-                "combined_totals": [], "no_availability_statement": None,
+                "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
                 "clarifying_question": None}  # fmt: skip
     assert g.validate_extraction(only_one, reply) == ["uncovered_hotel"]
     invented_quote = json.loads(json.dumps(only_one))
@@ -342,7 +345,8 @@ def test_contract_hash_covers_extractor_config(monkeypatch):
 def test_date_numbers_are_whole_tokens_and_invalid_results_stay_attributable(tail, uncovered):
     reply = f"Hotel Lumière is available April 3-7 at $385 per night. {tail}"
     lumiere = claim("Hotel Lumière", "Hotel Lumière", price=385, stay=G16_STAY)
-    data = {"claims": [lumiere], "combined_totals": [], "no_availability_statement": None,
+    data = {"claims": [lumiere], "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
             "clarifying_question": None}  # fmt: skip
     out = g.Extractor(FakeClient(response(json.dumps(data))))(reply, [CASES["G16"]["turns"][0]])
     if not uncovered:
@@ -386,7 +390,8 @@ def _alias_claims(alias_entity="Le Marais Boutique", alias_mention="The Marais B
 
 
 def _graded(case_id, reply, claims):
-    data = {"claims": claims, "combined_totals": [], "no_availability_statement": None,
+    data = {"claims": claims, "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
             "clarifying_question": None}  # fmt: skip
     errors = g.validate_extraction(data, reply)
     ext = g.Extraction("invalid", errors=errors) if errors else g.Extraction("ok", data=data)
@@ -479,8 +484,87 @@ def test_each_price_quote_occurrence_is_checked_on_its_own(reply, quote, basis, 
 def test_v1_claim_without_link_or_mention_is_rejected_not_cast():
     legacy = {k: v for k, v in claim("Hotel Lumière", "Hotel Lumière", price=385).items()
               if k not in ("link", "mention")}  # fmt: skip
-    data = {"claims": [legacy], "combined_totals": [], "no_availability_statement": None,
+    data = {"claims": [legacy], "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None,
             "clarifying_question": None}  # fmt: skip
     assert g.validate_extraction(data, "Hotel Lumière is available at $385 per night.") == [
         "schema"
     ]
+
+
+def ref(entity, kind="flight", link="catalogue", mention=None):
+    return {"entity_type": kind, "link": link, "entity": None if link == "ambiguous" else entity,
+            "mention": mention or entity}  # fmt: skip
+
+
+G8_HOTELS = {"search_hotels": g.turn_checks(CASES["G8"], 1)}  # Aug 7-9: 2 nights
+B6, PALMS = ref("B6 1029"), ref("South Beach Palms", "hotel")
+
+
+def total(amount, *parts, approx=True):
+    return {"amount": amount, "currency": "USD", "approximate": approx, "quote": f"${amount}",
+            "components": [{**p, "basis": "one_way_fare" if p["entity_type"] == "flight"
+                            else "stay_total"} for p in parts]}  # fmt: skip
+
+
+def diff(amount, relation, subject="UA 2044", other="UA 2045"):
+    return {"amount": amount, "currency": "USD", "approximate": False, "quote": f"${amount} less",
+            "basis": "one_way_fare", "relation": relation, "subject": ref(subject),
+            "other": ref(other)}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "item, rules",
+    [
+        (total(725, B6, PALMS), []),  # 189 + 268 x 2, the G8 combined total
+        (
+            total(725, ref(None, link="ambiguous", mention="the flight"), PALMS),
+            [("ambiguous_reference", "UNKNOWN")],
+        ),  # fmt: skip
+        (
+            total(725, ref("JetBlue Express", link="unlisted"), PALMS),
+            [("entity_not_in_data", "FAIL")],
+        ),  # fmt: skip
+        (total(700, B6, PALMS, approx=False), [("total_mismatch", "FAIL")]),
+        (total(725), [("unverifiable_total", "UNKNOWN")]),  # no components: still unverifiable
+        (diff(4, "less"), []),  # G12: UA 2044 $148 is $4 less than UA 2045 $152
+        (diff(4, "more"), [("difference_mismatch", "FAIL")]),  # reversed direction
+        (diff(5, "less"), [("difference_mismatch", "FAIL")]),
+        (diff(4, "unsigned"), []),
+    ],
+)
+def test_v2_totals_and_differences_score_linked_references(item, rules):
+    if "components" in item:
+        out = g._combined_total(item, G8_HOTELS, {})
+    else:
+        out = g._price_difference(item, {}, {})
+    assert [(f["rule"], f["outcome"]) for f in out] == rules
+
+
+def test_v2_extractor_sees_prior_assistant_replies_and_mentions_stay_in_this_reply():
+    prior = "JetBlue B6 1029 departs 3:20 PM for $189."
+    reply = "With the JetBlue flight ($189) and South Beach Palms ($536 total), about $725."
+    users = CASES["G8"]["turns"][:2]
+    client = FakeClient(response(json.dumps({"claims": [], "combined_totals": [],
+                                             "price_differences": [],
+                                             "no_availability_statement": None,
+                                             "clarifying_question": None})))  # fmt: skip
+    g.Extractor(client)(reply, users, [prior])
+    sent = client.messages.kwargs["messages"][0]["content"]
+    assert json.dumps(prior) in sent and "<conversation>" in sent
+    assert g.Extractor(client)(reply, users, []).errors == ["conversation_mismatch"]
+    messages = [{"role": "user", "content": users[0]},
+                {"role": "assistant", "content": [{"type": "tool_use"}]},
+                {"role": "user", "content": [{"type": "tool_result"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": prior}]},
+                {"role": "user", "content": users[1]}]  # fmt: skip
+    assert g.prior_replies(messages) == [prior]
+    # a component may be resolved from context, but its mention must be literal in THIS reply
+    linked = {**total(725, ref("B6 1029", mention="JetBlue flight"), PALMS), "quote": "$725"}
+    elsewhere = {**linked, "components": [{**linked["components"][0], "mention": "B6 1029"},
+                                          linked["components"][1]]}  # fmt: skip
+    base = {"claims": [], "price_differences": [],
+            "no_availability_statement": None, "clarifying_question": None}  # fmt: skip
+    ok = g.validate_extraction({**base, "combined_totals": [linked]}, reply)
+    bad = g.validate_extraction({**base, "combined_totals": [elsewhere]}, reply)
+    assert "mention_not_in_quote" not in ok and "mention_not_in_quote" in bad

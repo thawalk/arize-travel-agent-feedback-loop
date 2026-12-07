@@ -187,7 +187,7 @@ def test_candidate_runner_runs_repeats_1_to_3_never_0(monkeypatch):
         monkeypatch.setattr(cg, "_coverage", control_coverage)
     convs, staff = cg.grade_candidate_runs(
         lambda case: [{"reply": "CONTROL"} for _ in case["turns"]],
-        lambda reply, users: grounding.Extraction("ok"), INV,
+        lambda reply, users, *_: grounding.Extraction("ok"), INV,
     )  # fmt: skip
     assert {r["repeat"] for r in staff} == {1, 2, 3}
     assert all(sorted(v) == [1, 2, 3] for v in convs.values())
@@ -285,7 +285,7 @@ def run(frozen, monkeypatch, labels, patch=GOOD_PATCH, sandbox=None):
         proposal=proposal, patch=patch, base_sha=BASE_SHA, target_case="G16",
         frozen_grader=frozen[0], base_grades=frozen[1],
         sandbox_factory=lambda b, c, i: box, runner_factory=runner_factory,
-        extract=lambda reply, users: grounding.Extraction("ok"),
+        extract=lambda reply, users, *_: grounding.Extraction("ok"),
         source_hash=lambda root: "CONTROL",
         sanitise=lambda payload: payload,
     )  # fmt: skip
