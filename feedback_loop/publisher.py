@@ -104,6 +104,30 @@ def candidate_matches(root: Path, base_sha: str, candidate_sha: str, patch: byte
         return [] if files(expected) == files(actual) else ["candidate_tree_differs_from_patch"]
 
 
+def candidate_commit(root: Path, main_sha: str, patch: bytes, incident_id: str) -> str:
+    """The one-parent candidate for a fresh cause: pinned main plus the graded patch, built
+    from git objects only (a private index, no working tree or ref is touched), then checked
+    by candidate_matches like any other candidate."""
+    git = ["git", "-C", str(root)]
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
+        for cmd, data in ((["read-tree", main_sha], None), (["apply", "--cached", "-"], patch)):
+            subprocess.run([*git, *cmd], env=env, input=data, capture_output=True, check=True)
+        tree = subprocess.run(
+            [*git, "write-tree"], env=env, capture_output=True, text=True, check=True
+        ).stdout.strip()
+    sha = subprocess.run(
+        [*git, "commit-tree", tree, "-p", main_sha, "-m", f"Repair {incident_id}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    reasons = candidate_matches(root, main_sha, sha, patch)
+    if reasons:
+        raise RuntimeError(f"candidate commit does not match: {reasons}")
+    return sha
+
+
 def preconditions(verdict: dict, *, candidate_sha: str, main_sha: str, patch: bytes,
                   fingerprint: str, root: Path = cg.ROOT) -> list[str]:  # fmt: skip
     body = cg.unsealed(verdict, "verdict_sha256", "candidate_verdict")
