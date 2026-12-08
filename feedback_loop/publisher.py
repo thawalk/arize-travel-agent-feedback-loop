@@ -75,6 +75,14 @@ _SHA1 = re.compile(r"[0-9a-f]{40}")
 _RUN_NAME = re.compile(r"feedback-loop I-[0-9]{4} [0-9a-f]{16}")
 PENDING = "pending_correlation"
 BOT = "github-actions[bot]"
+# The generated candidate is authored and committed by the app (the notify.SENDER address),
+# never by whoever runs the host, which may have no git identity at all.
+SERVICE_IDENTITY = {
+    "GIT_AUTHOR_NAME": "Feedback loop",
+    "GIT_AUTHOR_EMAIL": "feedback-loop@example.test",
+    "GIT_COMMITTER_NAME": "Feedback loop",
+    "GIT_COMMITTER_EMAIL": "feedback-loop@example.test",
+}
 
 
 def run_name(incident_id: str, nonce: str) -> str:
@@ -132,6 +140,7 @@ def candidate_commit(root: Path, main_sha: str, patch: bytes, incident_id: str) 
         ).stdout.strip()
     sha = subprocess.run(
         [*git, "commit-tree", tree, "-p", main_sha, "-m", f"Repair {incident_id}"],
+        env={**os.environ, **SERVICE_IDENTITY},
         capture_output=True,
         text=True,
         check=True,

@@ -424,6 +424,28 @@ def test_control_candidate_commit_that_differs_from_the_graded_patch_is_blocked(
     assert gh.calls == []
 
 
+@pytest.mark.parametrize("ambient", ["none", "personal"])
+def test_candidate_commit_uses_the_service_identity_not_the_hosts(repo, monkeypatch, ambient):
+    """A hosted runner has no git identity, and a developer host has a personal one. Neither
+    may decide who the generated candidate is from."""
+    root, base, _ = repo
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL", "EMAIL"):  # fmt: skip
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    if ambient == "personal":
+        for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+            monkeypatch.setenv(var, "Ambient Person")
+        for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL", "EMAIL"):
+            monkeypatch.setenv(var, "ambient@example.test")
+    cand = publisher.candidate_commit(root, base, PATCH, "I-0001")
+    assert publisher.candidate_matches(root, base, cand, PATCH) == []
+    assert git(root, "rev-list", "--parents", "-n", "1", cand).split()[1:] == [base]
+    service = "Feedback loop <feedback-loop@example.test>"
+    assert git(root, "show", "-s", "--format=%an <%ae>|%cn <%ce>", cand) == f"{service}|{service}"
+
+
 def test_cli_without_explicit_token_is_blocked():
     argv = ["preflight", "--owner", "o", "--repo", "r"]
     assert publish_candidate.main(argv, stdin=io.StringIO("")) == 2
