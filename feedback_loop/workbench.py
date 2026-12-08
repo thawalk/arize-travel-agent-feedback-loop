@@ -30,6 +30,9 @@ EVENT_FIELDS = ("event", "at", "tool", "reason")  # anything else an adapter sen
 FINDING_FIELDS = ("rule", "outcome", "entity", "source", "detail")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 PR_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+_REPO_URL = re.escape("https://github.com/thawalk/arize-travel-agent-feedback-loop")
+REPO_RUN_URL = re.compile(_REPO_URL + r"/actions/runs/[0-9]+")
+REPO_PR_URL = re.compile(_REPO_URL + r"/pull/[0-9]+")
 # Families in the plan (D9, Stage 6), by evaluator key. Each shows as missing until rows
 # with its key exist.
 PLANNED_FAMILIES = {"price_availability": "Price and availability",
@@ -263,6 +266,28 @@ def snapshot(db_path: Path, source: str) -> dict:
         usage = _read(conn, "usage", unavailable, "created_at")
         attempts = _read(conn, "repair_attempts", unavailable, "created_at")
         derivation = _read(conn, "derivation", [])  # only derived copies have one
+        validations = (
+            {
+                r["job_id"]: r["validation"]
+                for r in conn.execute("SELECT job_id,validation FROM repair_attempts")
+            }
+            if attempts is not None
+            else {}
+        )
+    from feedback_loop import incident_status
+
+    current_ci = {}
+    for a in attempts or []:
+        try:
+            conn_validation = json.loads(validations.get(a["job_id"]) or "{}")
+        except (TypeError, ValueError):
+            conn_validation = {}
+        picked = incident_status.current(conn_validation.get("ci_receipts", []))
+        if picked is not None:
+            previous = current_ci.get(a["incident_id"])
+            if previous is None or picked["observed_at"] > previous["observed_at"]:
+                current_ci[a["incident_id"]] = picked
+
     turn_by_id = {t["turn_id"]: t for t in turns or []}
     for e in evaluations or []:
         e["turn"] = turn_by_id.get(e["turn_id"])
@@ -279,7 +304,37 @@ def snapshot(db_path: Path, source: str) -> dict:
         if i.get("pr_url") and not PR_URL.fullmatch(i["pr_url"]):
             i["pr_url"] = None
             unavailable.append(f"incidents.pr_url[{i['incident_id']}]: not a GitHub PR URL")
-    ci_recorded = any(a.get("ci_run_id") for a in attempts or [])
+    # Job results belong to exact recorded jobs, never the incident's latest occurrence.
+    eval_by_job = {e["job_id"]: e for e in evaluations or [] if e.get("job_id")}
+    attempt_by_job = {a["job_id"]: a for a in attempts or []}
+    for job in jobs or []:
+        evaluation = eval_by_job.get(job["job_id"])
+        attempt = attempt_by_job.get(job["job_id"])
+        if evaluation:
+            turn = turn_by_id.get(evaluation["turn_id"], {})
+            job.update(
+                turn_id=evaluation["turn_id"],
+                session_id=turn.get("session_id"),
+                trace_id=turn.get("trace_id"),
+                evaluation_label=evaluation["label"],
+            )
+            linked = {
+                o["incident_id"] for o in occurrences or [] if o["turn_id"] == evaluation["turn_id"]
+            }
+            if len(linked) == 1:
+                job["incident_id"] = linked.pop()
+        elif attempt:
+            job.update(
+                validation_state=attempt.get("validation_state"), outcome=attempt.get("outcome")
+            )
+        job.setdefault("turn_id", None)
+        job.setdefault("session_id", None)
+        job.setdefault("trace_id", None)
+    for incident in incidents or []:
+        incident["current_ci"] = current_ci.get(incident["incident_id"])
+    ci_recorded = any(a.get("ci_run_id") for a in attempts or []) or any(
+        c.get("run_id") for c in current_ci.values()
+    )
     return {
         "version": VERSION,
         "source": source,
@@ -393,6 +448,80 @@ def bridge_view(read: Callable[[], dict] | None, now: dt.datetime) -> dict:
     return view
 
 
+def load_ci_result(path: Path, db_path: Path) -> dict:
+    """Read a presenter-selected CI artifact without exposing protected case details.
+
+    The bundle supplies recorded GitHub identity. The sealed verdict supplies all grades.
+    This does not contact GitHub or certify its current PR state.
+    """
+    from feedback_loop import candidate_grade as cg
+
+    bundle = json.loads(Path(path).read_text())
+    if (
+        bundle.get("schema") != "workbench_ci_result.v1"
+        or not REPO_RUN_URL.fullmatch(bundle.get("run_url", ""))
+        or not REPO_PR_URL.fullmatch(bundle.get("pr_url", ""))
+        or not re.fullmatch(r"[0-9a-f]{40}", bundle.get("candidate_sha", ""))
+        or _utc(bundle.get("recorded_at")) is None
+        or not isinstance(bundle.get("human_review_pending"), bool)
+        or not re.fullmatch(r"[0-9a-f]{64}", bundle.get("incident_fingerprint", ""))
+    ):
+        raise ValueError(
+            "Invalid recorded CI bundle. Check its schema, GitHub links and timestamp."
+        )
+    verdict_path = Path(bundle["verdict_path"])
+    if not verdict_path.is_absolute():
+        verdict_path = Path(path).parent / verdict_path
+    saved = json.loads(verdict_path.read_text())
+    verdict = cg.unsealed(saved, "verdict_sha256", "candidate_verdict")
+    if verdict is None or saved.get("verdict_sha256") != bundle.get("verdict_sha256"):
+        raise ValueError(
+            "Recorded CI verdict failed its checksum. Select the original CI artifact."
+        )
+    with closing(_connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT fingerprint FROM incidents WHERE incident_id=?", (verdict["incident_id"],)
+        ).fetchone()
+    if row is None or row[0] != bundle["incident_fingerprint"]:
+        raise ValueError("Recorded CI result does not match the incident in this database.")
+    target = verdict.get("target_case")
+    inventory = verdict.get("inventory", {}).get("cases", {})
+    if inventory.get(target, {}).get("split") != "dev":
+        raise ValueError("Recorded CI result must name a development target case.")
+    view = cg.repair_view(saved)
+    pair = view["dev_per_case"].get(target)
+    # Fresh grades omit mode. Absent stays None ("not recorded"), never assumed live.
+    if pair is None or verdict.get("mode") not in (None, "cached_evidence", "live"):
+        raise ValueError("Recorded CI verdict has no supported target result or grading mode.")
+    coverage = verdict.get("coverage", {})
+    no_regressions = all(
+        p["candidate"]["passes"] >= p["base"]["passes"] for p in verdict["per_case"].values()
+    )
+    return {
+        "incident_id": verdict["incident_id"],
+        "verdict": view["verdict"],
+        "mode": verdict.get("mode"),
+        "target_case": target,
+        "base_passes": pair["base"]["passes"],
+        "base_repeats": pair["base"]["repeats"],
+        "candidate_passes": pair["candidate"]["passes"],
+        "candidate_repeats": pair["candidate"]["repeats"],
+        "cases_graded": coverage.get("cases_graded"),
+        "coverage_complete": coverage.get("base_complete") is True
+        and coverage.get("candidate_complete") is True,
+        "no_regressions": no_regressions,
+        "unit_status": verdict.get("unit", {}).get("status"),
+        "new_model_calls": verdict.get("provenance", {}).get("new_model_calls"),
+        "base_sha": verdict["base_sha"],
+        "patch_sha256": verdict["patch_sha256"],
+        "verdict_sha256": saved["verdict_sha256"],
+        **{
+            k: bundle[k]
+            for k in ("run_url", "pr_url", "candidate_sha", "recorded_at", "human_review_pending")
+        },
+    }
+
+
 def make_router(
     db_path: Path,
     *,
@@ -400,6 +529,7 @@ def make_router(
     progress: ProgressAdapter | None = None,
     progress_label: Literal["integrated", "fixture"] = "integrated",
     bridge: Callable[[], dict] | None = None,
+    status_refresh: Callable[[], dict] | None = None,
 ) -> APIRouter:
     """`progress(turn_id)` yields dicts with `event` (one of PROGRESS_EVENTS), `at` and
     optionally `tool`, emitted by real wrapper hooks. A fixture adapter must say so."""
@@ -429,6 +559,14 @@ def make_router(
 
     @router.get("/state")
     def state():
+        refresh_error = None
+        if status_refresh is not None:
+            try:
+                status_refresh()
+            except Exception:  # explicit opt-in refresh, no exception text or credentials
+                refresh_error = (
+                    "Incident status could not be refreshed. Saved observations may be stale."
+                )
         try:
             body = snapshot(db_path, source)
         except sqlite3.Error as exc:  # missing or unreadable DB: say so, never an empty state
@@ -439,6 +577,15 @@ def make_router(
         body["progress"] = {"available": progress is not None,
                             "label": progress_label if progress else None}  # fmt: skip
         body["ax_bridge"] = bridge_view(bridge, dt.datetime.now(dt.UTC))
+        body["status_refresh_error"] = refresh_error
+        if refresh_error:
+            for incident in body.get("incidents") or []:
+                if incident.get("current_ci"):
+                    incident["current_ci"] = {
+                        **incident["current_ci"],
+                        "ci_status": "read_failed",
+                        "reasons": ["github_refresh_failed"],
+                    }
         return JSONResponse(body, headers=headers)
 
     @router.get("/progress/{turn_id}")

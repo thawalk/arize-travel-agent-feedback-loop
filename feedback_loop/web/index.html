@@ -12,8 +12,8 @@
   <header>
     <div>
       <h1>Feedback loop workbench</h1>
-      <p class="sub">Read-only staff view of one SQLite store. Only the demo turn box, when the
-        chat service is integrated, sends a message to <code>/chat/async</code>.</p>
+      <p class="sub">Recorded activity from one selected database. This is not the complete history of
+        every test. Refresh reloads the saved results. Times are shown in UTC.</p>
     </div>
     <div class="head-meta">
       <span id="source" class="badge">loading</span>
@@ -25,18 +25,18 @@
   <div id="error" class="banner bad" role="alert" hidden></div>
   <div id="unavailable" class="banner warn" hidden></div>
   <nav>
-    <a href="#incidents">Incidents</a><a href="#jobs">Jobs</a><a href="#outbox">Outbox</a>
+    <a href="#incidents">Incidents</a><a href="#jobs">Background work</a><a href="#outbox">Alert emails</a>
     <a href="#evaluations">Evaluations</a><a href="#coverage">Coverage</a><a href="#usage">Usage</a>
-    <a href="#ax-bridge">AX alerts</a><a href="#progress">Progress</a>
+    <a href="#ax-bridge">AX monitoring</a><a href="#progress">Progress</a>
   </nav>
   <main>
-    <section id="incidents"><h2>Incidents</h2><div class="body"></div></section>
-    <section id="jobs"><h2>Jobs</h2><div class="body"></div></section>
-    <section id="outbox"><h2>Alert outbox</h2><div class="body"></div></section>
-    <section id="evaluations"><h2>Evaluations</h2><div class="body"></div></section>
-    <section id="coverage"><h2>Coverage</h2><div class="body"></div></section>
-    <section id="usage"><h2>Model usage</h2><div class="body"></div></section>
-    <section id="ax-bridge"><h2>AX alert bridge</h2><div class="body"></div></section>
+    <section id="incidents"><h2>Incidents</h2><p class="section-help">Detected problems and proposed fixes. An open incident is not resolved just because a repair attempt finished.</p><div class="body"></div></section>
+    <section id="jobs"><h2>Background work</h2><p class="section-help">Evaluation and investigation tasks. Completed means the task finished, not that the answer or fix passed.</p><div class="body"></div></section>
+    <section id="outbox"><h2>Alert emails</h2><p class="section-help">Email delivery records for this database. Mailpit may also contain messages from other runs.</p><div class="body"></div></section>
+    <section id="evaluations"><h2>Evaluation results</h2><p class="section-help">Checks of individual agent responses. PASS, FAIL and UNKNOWN are different outcomes. UNKNOWN is not a pass.</p><div class="body"></div></section>
+    <section id="coverage"><h2>Evaluation coverage</h2><p class="section-help">Which requests have been checked, and which are still missing results.</p><div class="body"></div></section>
+    <section id="usage"><h2>Model usage</h2><p class="section-help">Recorded calls and tokens, grouped by component. Agent, evaluator and repair activity are separate.</p><div class="body"></div></section>
+    <section id="ax-bridge"><h2>AX monitoring connection</h2><p class="section-help">Reads AX monitor states back into the app. A connected bridge does not by itself prove all labels arrived in AX.</p><div class="body"></div></section>
     <section id="progress">
       <h2>Turn progress</h2>
       <div id="progress-status" class="banner"></div>
@@ -44,15 +44,15 @@
         <label for="chat-message">Demo turn</label>
         <input id="chat-message" name="message" maxlength="2000" required
                placeholder="Ask the travel agent">
-        <button type="submit">Send via /chat/async</button>
+        <button type="submit">Send message</button>
       </form>
       <p id="chat-reply" class="reply" hidden></p>
       <dl id="turn-links" class="facts" hidden></dl>
       <form id="progress-form">
-        <label for="turn-id">Turn ID</label>
+        <label for="turn-id">Request ID</label>
         <input id="turn-id" name="turn" placeholder="00000000-0000-0000-0000-000000000000"
                pattern="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" required>
-        <button type="submit">Follow</button>
+        <button type="submit">Follow progress</button>
       </form>
       <ol id="progress-events" class="timeline"></ol>
     </section>

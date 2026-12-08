@@ -70,3 +70,16 @@ input { font: 12px ui-monospace, Menlo, monospace; padding: 5px 8px; width: min(
 }
 [hidden] { display: none !important; }
 .reply { white-space: pre-wrap; border-left: 3px solid var(--muted); padding: 6px 10px; }
+
+.section-help { color: var(--muted); margin: -3px 0 12px; max-width: 85ch; }
+.findings li { margin: 4px 0; }
+.findings .badge { margin-left: 6px; }
+.attempt { padding: 8px 0; }
+.attempt dd > p { max-width: 85ch; }
+.card h3 time { margin-left: 4px; }
+
+.job-card { margin-top: 10px; }
+.job-card > p { margin: 0 0 8px; }
+.job-details { margin-top: 8px; }
+.job-details summary { color: var(--info); cursor: pointer; }
+.job-details dl { margin-top: 8px; }

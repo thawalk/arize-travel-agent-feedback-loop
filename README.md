@@ -325,7 +325,19 @@ uv run python scripts/v1_baseline.py log-ax --run-label g-stub-1 --dry-run
 
 `scripts/critical_loop.py` persists turns and runs evaluation and alert workers.
 `scripts/investigate.py` continues an incident through an isolated repair attempt and independent checks.
-`scripts/workbench_preview.py` exposes a read-only operational view, including actual progress and blocked validation reasons.
+`scripts/workbench_preview.py` exposes an operational view, including actual progress and blocked validation reasons.
+To reconcile an existing incident with GitHub, use a writable working database and the recorded CI bundle:
+
+```sh
+.venv/bin/python scripts/workbench_preview.py --db PATH --source development --ci-result BUNDLE --sync-ci
+```
+
+Each page refresh reads the PR and CI status from GitHub and saves an observation against the same incident.
+The original repair verdict remains in history.
+This mode does not create or change PRs, run workflows, or call the agent.
+A changed PR head or failed refresh is shown as unverified or stale instead of retaining an old success.
+A CI BLOCKED verdict bound to the same run, candidate and patch is shown as blocked, never as passed.
+Without `--sync-ci`, the database is read-only and shows saved records.
 
 Candidate acceptance remains blocked without an accepted frozen grader and complete paired baseline coverage.
 Local checks do not establish a GitHub Actions run or an accepted repair PR.

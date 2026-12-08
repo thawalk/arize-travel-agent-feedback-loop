@@ -257,3 +257,117 @@ def test_ci_run_cell_claims_a_local_verdict_only_when_one_is_recorded():
     none, no_verdict, local = json.loads(out)
     assert none == no_verdict == "unavailable: no GitHub workflow run recorded"
     assert local.endswith("The CI verdict above was run locally")
+
+
+def test_recorded_ci_result_is_sealed_scoped_and_does_not_rewrite_history(db, tmp_path):
+    from feedback_loop import candidate_grade as cg
+    from feedback_loop.workbench import load_ci_result
+
+    pair = {"base": {"passes": 0, "repeats": 3}, "candidate": {"passes": 3, "repeats": 3}}
+    verdict = cg.seal(
+        {
+            "kind": "candidate_verdict",
+            "incident_id": "I-0001",
+            "verdict": "ACCEPT",
+            "mode": "cached_evidence",
+            "target_case": "G16",
+            "base_sha": "b" * 40,
+            "patch_sha256": "c" * 64,
+            "blocking_reasons": [],
+            "inventory": {"cases": {"G16": {"split": "dev"}, "PRIVATE-CASE": {"split": "ci"}}},
+            "per_case": {"G16": pair, "PRIVATE-CASE": pair},
+            "coverage": {"cases_graded": 2, "base_complete": True, "candidate_complete": True},
+            "unit": {"status": "passed"},
+            "provenance": {"new_model_calls": 0},
+        },
+        "verdict_sha256",
+    )
+    artifact = tmp_path / "verdict.json"
+    artifact.write_text(json.dumps(verdict))
+    bundle = {
+        "schema": "workbench_ci_result.v1",
+        "verdict_path": str(artifact),
+        "verdict_sha256": verdict["verdict_sha256"],
+        "candidate_sha": "a" * 40,
+        "incident_fingerprint": f"fp-{SECRETISH}",
+        "run_url": "https://github.com/thawalk/arize-travel-agent-feedback-loop/actions/runs/123",
+        "pr_url": "https://github.com/thawalk/arize-travel-agent-feedback-loop/pull/3",
+        "recorded_at": "2026-12-08T08:01:43Z",
+        "human_review_pending": True,
+    }
+    # Production bundles use a 64-hex fingerprint. This fixture keeps a private marker.
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE incidents SET fingerprint=?", ("f" * 64,))
+    conn.commit()
+    conn.close()
+    bundle["incident_fingerprint"] = "f" * 64
+    path = tmp_path / "bundle.json"
+    path.write_text(json.dumps(bundle))
+    before = db.read_bytes()
+    result = load_ci_result(path, db)
+    assert result["base_passes"] == 0 and result["candidate_passes"] == 3
+    assert "PRIVATE-CASE" not in json.dumps(result)
+    assert db.read_bytes() == before
+    bundle["incident_fingerprint"] = "e" * 64
+    path.write_text(json.dumps(bundle))
+    with pytest.raises(ValueError, match="does not match"):
+        load_ci_result(path, db)
+    bundle["incident_fingerprint"] = "f" * 64
+    path.write_text(json.dumps(bundle))
+    artifact.write_text(json.dumps(verdict | {"verdict": "REJECTED"}))
+    with pytest.raises(ValueError, match="checksum"):
+        load_ci_result(path, db)
+
+
+def test_a_locally_sealed_accept_is_never_served_as_a_ci_result(db):
+    """A seal anyone can recompute is not CI. Only persisted GitHub observations show CI."""
+    from scripts import workbench_preview
+
+    body = client(db, source="development").get("/ops/state").json()
+    assert "latest_ci_result" not in body
+    assert body["incidents"][0]["current_ci"] is None
+    with pytest.raises(SystemExit):
+        workbench_preview.main(["--db", str(db), "--source", "control", "--ci-result", str(db)])
+
+
+def test_a_fresh_verdict_without_mode_loads_with_mode_not_recorded(db, tmp_path):
+    """Fresh CI grades omit `mode`. Absent stays unknown, never assumed fresh or cached."""
+    from feedback_loop import candidate_grade as cg
+    from feedback_loop.workbench import load_ci_result
+
+    pair = {"base": {"passes": 0, "repeats": 3}, "candidate": {"passes": 3, "repeats": 3}}
+    body = {
+        "kind": "candidate_verdict",
+        "incident_id": "I-0001",
+        "verdict": "BLOCKED",
+        "target_case": "G16",
+        "base_sha": "b" * 40,
+        "patch_sha256": "c" * 64,
+        "blocking_reasons": ["baseline_coverage_incomplete"],
+        "inventory": {"cases": {"G16": {"split": "dev"}}},
+        "per_case": {"G16": pair},
+        "coverage": {"cases_graded": 1, "base_complete": True, "candidate_complete": False},
+        "unit": {"status": "passed"},
+    }
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE incidents SET fingerprint=?", ("f" * 64,))
+    conn.commit()
+    conn.close()
+
+    def load(verdict_body):
+        verdict = cg.seal(verdict_body, "verdict_sha256")
+        (tmp_path / "v.json").write_text(json.dumps(verdict))
+        path = tmp_path / "bundle.json"
+        path.write_text(json.dumps({
+            "schema": "workbench_ci_result.v1", "verdict_path": "v.json",
+            "verdict_sha256": verdict["verdict_sha256"], "candidate_sha": "a" * 40,
+            "incident_fingerprint": "f" * 64, "recorded_at": "2026-12-08T08:01:43Z",
+            "run_url": "https://github.com/thawalk/arize-travel-agent-feedback-loop/actions/runs/1",
+            "pr_url": "https://github.com/thawalk/arize-travel-agent-feedback-loop/pull/4",
+            "human_review_pending": True}))  # fmt: skip
+        return load_ci_result(path, db)
+
+    assert load(body)["mode"] is None
+    assert load(body | {"mode": "live"})["mode"] == "live"
+    with pytest.raises(ValueError):
+        load(body | {"mode": "replay_unknown"})
