@@ -2,6 +2,7 @@
 
     repair_coordinator.py run --db DB --out-root DIR --live [--publish]
     repair_coordinator.py sync-ci --db DB --run-dir DIR       # read-only GitHub, writes the store
+    critical_loop.py worker ... --repair-lane [--repair-publish]   # the unattended lane
 
 `run` connects existing pieces and grades nothing itself:
 1. Preflight, before any claim or paid call: a clean tree, HEAD equal to freshly fetched
@@ -21,20 +22,33 @@ journal never repeats its paid grade or dispatch: the incident goes to needs_hum
 evidence and any nonce kept. A security hold that lands while a child is already running is
 seen when the child exits, the child is not cancelled.
 
-`sync-ci` binds the journal's dispatched run, the bot statuses on the candidate, the sealed
-CI verdict and the bot draft, appends a receipt, and sets pr_url and repair_status. A green
-workflow alone is never acceptance, and nothing is ever labelled merged or repaired.
+`sync-ci` (observe) binds the journal's dispatched run, the bot statuses on the candidate,
+the sealed CI verdict and the bot draft, appends a receipt, and sets pr_url and
+repair_status. A green workflow alone is never acceptance, and nothing is ever labelled
+merged or repaired.
 Only repair_view fields reach repair_attempts.validation. Staff verdicts stay in the run dir.
+
+Lane is the same two steps inside the worker, with no human command between them. One
+controller per out root (an flock). While a dispatched run is open it only observes that
+run, at most once per CI_POLL_S, until a terminal receipt or CI_TIMEOUT_S, which goes to
+needs_human and is never green. Otherwise it peeks SQLite for a due job and makes no GitHub
+call when there is none. Any refusal, stop or error holds the lane until the worker is
+restarted. Stopping the worker during a paid step leaves an unfinished journal (needs_human
+at the next start) and does not kill a child process that is already running.
 """
 
 import feedback_loop  # noqa: F401, I001  must run before any agent import (env scrub)
 
 import argparse
+import contextlib
+import datetime as dt
+import fcntl
 import json
 import os
 import secrets
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import evidence_replay as er
@@ -49,7 +63,10 @@ OWNER, REPO_NAME = rrp.REPO.split("/")
 REMOTE = f"https://github.com/{rrp.REPO}.git"
 FROZEN = Path("evals/frozen/grader.json")
 BASE_GRADES = Path("evals/frozen/base_grades")
-TERMINAL = {"stopped", "needs_human", "published"}
+TERMINAL = {"stopped", "needs_human", "published", "ci_synced"}
+CI_POLL_S = 60.0  # read-only GitHub checks of an open run, at most one a minute
+CI_TIMEOUT_S = 3 * 3600.0  # ponytail: fixed bound, a slower run goes to a human
+LANE_IDLE_S = 5.0  # SQLite peek interval when idle
 api = rrp.gh_api  # read-only gh metadata for sync-ci
 
 
@@ -369,8 +386,8 @@ def run(args) -> int:
             root=ROOT,
             nonce=nonce,
         )
-    except Exception as exc:  # noqa: BLE001  recorded for a human, never retried
-        result = {"status": "exception", "reasons": [type(exc).__name__]}
+    except Exception:  # noqa: BLE001  recorded for a human, never retried
+        result = {"status": "exception", "reasons": ["publish_raised"]}
     journal(run_dir, "published", result=result)
     ok = result["status"] == "dispatched"
     writeback(
@@ -393,8 +410,18 @@ def git_diff(base: str, head: str) -> bytes:
     ).stdout
 
 
-def sync_ci(args) -> int:
-    run_dir = Path(args.run_dir).resolve()
+def dispatched(run_dir: Path) -> dict | None:
+    """The journal's dispatch result while it still has no terminal CI receipt."""
+    done = phases(run_dir)
+    if not done or done[-1]["phase"] != "published":
+        return None
+    result = done[-1].get("result") or {}
+    return result if result.get("status") == "dispatched" else None
+
+
+def observe(conn, run_dir: Path) -> dict:
+    """One bounded read of the journaled dispatch. A terminal result is written back with a
+    new receipt and journaled as ci_synced. A run still in progress changes nothing."""
     done = {p["phase"]: p for p in phases(run_dir)}
     result = (done.get("published") or {}).get("result") or {}
     if result.get("status") != "dispatched":
@@ -405,8 +432,7 @@ def sync_ci(args) -> int:
     run = api(f"repos/{rrp.REPO}/actions/runs/{run_id}")
     reasons = rrp.run_reasons(run, run_id)
     if "run_not_completed" in reasons:
-        print(json.dumps({"status": "pending", "run_id": run_id}))
-        return 0
+        return {"status": "pending", "run_id": run_id}
     if (
         run.get("display_title") != publisher.run_name(incident, nonce)
         or run.get("head_sha") != main_sha
@@ -457,7 +483,6 @@ def sync_ci(args) -> int:
         "reasons": reasons,
         "at": store.now(),
     }
-    conn = store.connect(Path(args.db))
     writeback(
         conn,
         done["preflight"]["job_id"],
@@ -466,16 +491,96 @@ def sync_ci(args) -> int:
         pr_url=None if reasons else pr_url,
         ci_receipts=receipt,
     )
-    print(
-        json.dumps(
-            {
-                "status": "not_accepted" if reasons else "accepted_draft_open",
-                "reasons": reasons,
-                "pr_url": pr_url,
-            }
+    status = "not_accepted" if reasons else "accepted_draft_open"
+    journal(run_dir, "ci_synced", status=status, reasons=reasons)
+    return {"status": status, "reasons": reasons, "pr_url": pr_url}
+
+
+def sync_ci(args) -> int:
+    run_dir = Path(args.run_dir).resolve()
+    with controller_lock(run_dir.parent):  # never alongside a lane observing the same run
+        out = observe(store.connect(Path(args.db)), run_dir)
+    print(json.dumps(out))
+    return 1 if out["status"] == "not_accepted" else 0
+
+
+@contextlib.contextmanager
+def controller_lock(out_root: Path):
+    """One repair controller per out root, CLI or lane, released when the holder ends."""
+    out_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(out_root / ".controller.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise SystemExit("another repair controller holds this out root") from None
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
+class Lane:
+    """The worker's opt-in repair lane: run() for a due job, observe() for an open dispatch."""
+
+    def __init__(self, db, out_root, *, publish: bool):
+        self.db, self.publish = Path(db), publish
+        self.out_root = Path(out_root).resolve()
+        self._lock = contextlib.ExitStack()
+        self._lock.enter_context(controller_lock(self.out_root))
+        self.held, self.next_poll = None, 0.0
+
+    def close(self):
+        self._lock.close()
+
+    def hold(self, reason: str) -> None:
+        self.held = reason  # sticky until the worker restarts
+        print(json.dumps({"repair_lane": "held", "reason": reason}), flush=True)
+
+    def step(self, conn) -> bool:
+        if self.held:
+            return False
+        open_runs = [d for d in sorted(self.out_root.iterdir()) if d.is_dir() and dispatched(d)]
+        if open_runs:  # never start new paid work while a dispatch is unsettled
+            if time.monotonic() < self.next_poll:
+                return False
+            self.next_poll = time.monotonic() + CI_POLL_S
+            return self._observe(conn, open_runs[0])
+        if due_job(conn) is None:  # SQLite only, no GitHub call without work
+            return False
+        ns = argparse.Namespace(
+            db=str(self.db), out_root=str(self.out_root), live=True, publish=self.publish
         )
-    )
-    return 1 if reasons else 0
+        try:
+            code = run(ns)
+        except (Exception, SystemExit):  # noqa: BLE001  constant text, the journal has the phase
+            code = None
+        if code != 0:
+            self.hold("repair run did not finish cleanly, see its journal")
+        return True
+
+    def _observe(self, conn, run_dir: Path) -> bool:
+        started = dt.datetime.fromisoformat(phases(run_dir)[-1]["at"])
+        if (dt.datetime.now(dt.UTC) - started).total_seconds() > CI_TIMEOUT_S:
+            first = phases(run_dir)[0]
+            journal(run_dir, "ci_synced", status="timeout", reasons=["ci_observation_timeout"])
+            writeback(
+                conn,
+                first["job_id"],
+                first["incident_id"],
+                "needs_human",
+                coordinator={"state": "needs_human", "reason": "ci_observation_timeout"},
+            )
+            self.hold("trusted CI did not finish in time")
+            return True
+        try:
+            out = observe(conn, run_dir)
+        except (Exception, SystemExit):  # noqa: BLE001  transient read, retried until the bound
+            print(json.dumps({"repair_lane": "ci read failed, will retry"}), flush=True)
+            return False
+        if out["status"] != "pending":
+            print(json.dumps({"repair_lane": "ci_synced", "status": out["status"]}), flush=True)
+        return False
 
 
 def main(argv=None) -> int:
@@ -490,7 +595,12 @@ def main(argv=None) -> int:
     s.add_argument("--db", required=True)
     s.add_argument("--run-dir", required=True)
     args = ap.parse_args(argv)
-    return run(args) if args.cmd == "run" else sync_ci(args)
+    if args.cmd == "sync-ci":
+        return sync_ci(args)
+    if not args.live:
+        return run(args)  # the consent refusal, before any lock or file
+    with controller_lock(Path(args.out_root).resolve()):
+        return run(args)
 
 
 if __name__ == "__main__":

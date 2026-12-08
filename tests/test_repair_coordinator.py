@@ -27,11 +27,14 @@ class FakeGh:
 
     def __init__(self, main_sha, branches=None):
         self.main, self.branches, self.calls = main_sha, dict(branches or {}), []
+        self.reads = 0
 
     def branch_sha(self, name):
+        self.reads += 1
         return self.main if name == "main" else self.branches.get(name)
 
     def open_prs(self):
+        self.reads += 1
         return []
 
     def push_branch(self, name, sha):
@@ -146,6 +149,10 @@ def loop(repo, tmp_path, monkeypatch):  # noqa: F811
     }
 
 
+def run_dirs(out):
+    return [d for d in out.iterdir() if d.is_dir()]  # the controller lock is a file
+
+
 def incident(conn):
     return conn.execute("SELECT repair_status, pr_url FROM incidents").fetchone()
 
@@ -169,7 +176,7 @@ def test_one_due_job_runs_investigate_grade_commit_and_one_dispatch(loop):
     assert validation["reasons"] == ["ci_runner_not_wired_here"]
     assert validation["host_grade"]["verdict"] == "ACCEPT"
     assert validation["publication"]["run_id"] == 7
-    (run_dir,) = loop["out"].iterdir()
+    (run_dir,) = run_dirs(loop["out"])
     phases = [p["phase"] for p in rc.phases(run_dir)]
     assert phases == [
         "preflight",
@@ -222,7 +229,7 @@ def test_restart_after_grade_or_dispatch_started_never_calls_again(loop, phase, 
     assert len(loop["calls"]["grade"]) == n_grades and loop["calls"]["investigate"] == 1
     assert loop["gh"].calls == []
     assert incident(loop["conn"])["repair_status"] == "needs_human"
-    (run_dir,) = loop["out"].iterdir()
+    (run_dir,) = run_dirs(loop["out"])
     last = rc.phases(run_dir)[-1]
     assert last["phase"] == "needs_human" and last["reason"] == f"unfinished_after:{phase}"
     if phase == "publish_started":
@@ -251,10 +258,31 @@ def test_cli_requires_explicit_live_consent(loop, capsys):
     assert loop["calls"] == {"investigate": 0, "grade": []}
 
 
+def ci_api(loop, state="success", verdict_name="ACCEPT", pending=0):
+    """FAKE GitHub read API for the journaled dispatch: run, statuses, artifact, bot draft.
+    The first `pending` run reads say in_progress. Built at call time from the journal."""
+    reads = {"run": 0}
+
+    def api(path, raw=False):
+        if path.endswith("/actions/runs/7"):
+            reads["run"] += 1
+        responses = _responses(loop, state, verdict_name)
+        if reads["run"] <= pending:
+            responses[f"repos/{rrp.REPO}/actions/runs/7"]["status"] = "in_progress"
+        return responses[path]
+
+    api.reads = reads
+    return api
+
+
 def _ci_world(loop, state="success", verdict_name="ACCEPT"):
-    """FAKE GitHub read API for a dispatched run: run, statuses, artifact, bot draft."""
     assert rc.main(loop["argv"]) == 0
-    (run_dir,) = loop["out"].iterdir()
+    (run_dir,) = run_dirs(loop["out"])
+    return run_dir, ci_api(loop, state, verdict_name)
+
+
+def _responses(loop, state, verdict_name):
+    (run_dir,) = run_dirs(loop["out"])
     pub = rc.phases(run_dir)[-1]["result"]
     cand, nonce = pub["candidate_sha"], pub["inputs"]["nonce"]
     derived = subprocess.run(
@@ -322,7 +350,7 @@ def _ci_world(loop, state="success", verdict_name="ACCEPT"):
             }
         ],
     }
-    return run_dir, lambda path, raw=False: responses[path]
+    return responses
 
 
 def test_sync_ci_binds_run_statuses_sealed_verdict_and_bot_draft(loop, monkeypatch):
@@ -361,3 +389,74 @@ def test_gh_login_push_is_allowlisted_to_the_incident_branch_and_exact_origin(lo
         gh.push_branch("repair/I-0002", loop["base"])
     with pytest.raises(RuntimeError, match="not allowlisted"):  # origin is the temp bare repo
         gh.push_branch("repair/I-0001", loop["base"])
+
+
+def worker(loop, *flags, seconds="4"):
+    import critical_loop
+
+    argv = ["worker", "--extractor", "stub", "--db", str(loop["db"]), "--seconds", seconds]
+    return critical_loop.main([*argv, "--repair-out", str(loop["out"]), *flags])
+
+
+def test_worker_lane_takes_a_queued_incident_to_dispatch_and_ci_writeback(loop, monkeypatch):
+    """No manual run or sync-ci: the worker claims, grades once, dispatches once, then
+    observes the persisted run through one in_progress read to its terminal receipt."""
+    api = ci_api(loop, pending=1)
+    monkeypatch.setattr(rc, "api", api)
+    monkeypatch.setattr(rc, "CI_POLL_S", 0.0)
+    monkeypatch.setattr(rc, "LANE_IDLE_S", 0.01)
+    assert worker(loop, "--repair-lane", "--repair-publish") == 0
+    assert loop["calls"]["investigate"] == 1 and len(loop["calls"]["grade"]) == 1
+    assert [c[0] for c in loop["gh"].calls] == ["push", "dispatch"]
+    assert api.reads["run"] == 2  # one in_progress read, then the completed run
+    assert tuple(incident(loop["conn"])) == (
+        "ci_accepted_draft_open",
+        "https://example.test/pull/9",
+    )
+    (run_dir,) = run_dirs(loop["out"])
+    assert [p["phase"] for p in rc.phases(run_dir)][-3:] == [
+        "publish_started",
+        "published",
+        "ci_synced",
+    ]
+
+
+def test_worker_lane_is_off_by_default_and_publish_needs_lane_consent(loop):
+    assert worker(loop, seconds="0.3") == 0
+    assert loop["calls"] == {"investigate": 0, "grade": []}
+    assert loop["gh"].reads == 0 and not loop["out"].exists()
+    with pytest.raises(SystemExit, match="needs --repair-lane"):
+        worker(loop, "--repair-publish", seconds="0.3")
+
+
+class FLCANARYError(RuntimeError):
+    pass
+
+
+def test_lane_holds_after_a_failure_and_never_polls_github_without_work(loop, monkeypatch, capsys):
+    lane = rc.Lane(loop["db"], loop["out"], publish=True)
+    with pytest.raises(SystemExit, match="another repair controller"):
+        rc.Lane(loop["db"], loop["out"], publish=True)  # one controller per out root
+    monkeypatch.setattr(rc, "investigate_job", lambda *a: (_ for _ in ()).throw(FLCANARYError()))
+    assert lane.step(loop["conn"]) is True and lane.held
+    reads = loop["gh"].reads
+    assert lane.step(loop["conn"]) is False and loop["gh"].reads == reads  # held, sticky
+    assert "FLCANARY" not in capsys.readouterr().out
+    lane.close()
+    with store.tx(loop["conn"]):
+        loop["conn"].execute("UPDATE jobs SET status='succeeded'")
+    idle = rc.Lane(loop["db"], tmp := loop["out"].parent / "idle", publish=True)
+    assert idle.step(loop["conn"]) is False and loop["gh"].reads == reads and run_dirs(tmp) == []
+    idle.close()
+
+
+def test_ci_observation_timeout_goes_to_a_human_never_green(loop, monkeypatch):
+    assert rc.main(loop["argv"]) == 0
+    monkeypatch.setattr(rc, "api", ci_api(loop, pending=99))
+    monkeypatch.setattr(rc, "CI_TIMEOUT_S", -1.0)
+    lane = rc.Lane(loop["db"], loop["out"], publish=True)
+    lane.step(loop["conn"])
+    lane.close()
+    assert tuple(incident(loop["conn"])) == ("needs_human", None)
+    (run_dir,) = run_dirs(loop["out"])
+    assert rc.phases(run_dir)[-1]["status"] == "timeout" and lane.held
