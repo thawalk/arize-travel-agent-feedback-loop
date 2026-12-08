@@ -564,9 +564,16 @@ def test_ax_destination_incident_hands_grounded_route_findings_to_bounded_repair
           "readback": lambda rs: {r["trace_id"]: {"verified": True} for r in rs},
           "log": stub_log}  # fmt: skip
     ax_facts.export_tick(db, ledger, **kw)  # trace verified, then facts in the same tick
-    [fail] = ax_facts.failing_turns(ledger, "clarification", "2000-01-01", store.now(5))
+    [fail] = ax_facts.failing_turns(
+        ledger, "clarification", "2000-01-01T00:00:00+00:00", store.now(5)
+    )
     # A monitor evaluated before the fact was acked can not have counted it: not listed.
-    assert ax_facts.failing_turns(ledger, "clarification", "2000-01-01", fail["turn_at"]) == []
+    assert (
+        ax_facts.failing_turns(
+            ledger, "clarification", "2000-01-01T00:00:00+00:00", fail["turn_at"]
+        )
+        == []
+    )
     key = "ax_monitor|M-clarification"
     incident, _ = store.monitor_alert(conn, key=key, rule="clarification_rate", rule_version="v",
                                       severity="SEV3", subject="s", body="b")  # fmt: skip

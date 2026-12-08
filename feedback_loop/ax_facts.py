@@ -299,6 +299,10 @@ def failing_turns(ledger_path, family: str, since: str, until: str) -> list[dict
     in (since, until], the time AX's window counts by, and a fact write acked no later than
     `until` (the monitor's evaluatedAt), so a fact sent after that evaluation is never
     listed. A listed turn is a local correlation, not proof AX counted it. Read-only."""
+    start, end = _utc(since), _utc(until)
+    if start is None or end is None:
+        raise ValueError("window bounds must be timezone-aware ISO times")
+    since, until = start.isoformat(timespec="microseconds"), end.isoformat(timespec="microseconds")
     conn = _ro(ledger_path)
     try:
         rows = conn.execute(
@@ -308,11 +312,10 @@ def failing_turns(ledger_path, family: str, since: str, until: str) -> list[dict
             " AND f.label='fail' AND f.root_at > ? AND f.root_at <= ?",
             (family, eval_name(family), since, until),
         )
-        end = _utc(until)
         out = [dict(r) for r in rows]
     finally:
         conn.close()
-    acked = [r for r in out if end and _utc(r["written_at"]) and _utc(r["written_at"]) <= end]
+    acked = [r for r in out if _utc(r["written_at"]) and _utc(r["written_at"]) <= end]
     return sorted(acked, key=lambda r: (r["turn_at"], r["turn_id"]))
 
 

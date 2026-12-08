@@ -164,7 +164,12 @@ def test_facts_export_writes_ready_facts_once_and_resolves_failing_turns(served)
     since, until = "2000-01-01T00:00:00+00:00", "2999-01-01T00:00:00+00:00"
     failing = ax_facts.failing_turns(ledger, "session_generic_error", since, until)
     assert len(failing) == 1 and failing[0]["root_span_id"]
-    assert ax_facts.failing_turns(ledger, "session_generic_error", "2999-01-01", "2999-01-02") == []
+    # AX's evaluatedAt shape ("...Z") bounds the window like any UTC time.
+    later = ("2999-01-01T00:00:00.000Z", "2999-01-02T00:00:00.000Z")
+    assert ax_facts.failing_turns(ledger, "session_generic_error", *later) == []
+    turn_at = failing[0]["turn_at"]
+    z = ax_facts._utc(turn_at).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    assert len(ax_facts.failing_turns(ledger, "session_generic_error", since, z)) <= 1
 
 
 def test_unmapped_fail_rule_is_human_only_and_not_a_price_fault():
