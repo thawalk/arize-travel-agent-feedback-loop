@@ -195,3 +195,32 @@ def test_each_evaluation_revision_keeps_its_own_findings(db, tie):
     assert (None if evidence is None else [(f["outcome"], f["detail"]) for f in evidence]) == (
         None if tie else [("FAIL", "old reason")]
     )
+
+
+def test_recorded_ci_run_receipt_and_pr_are_shown_only_when_persisted(db):
+    """FIXTURE row shaped like the repair lane's writeback. Staff-only grade detail is absent
+    from the snapshot, and a stored status is not turned into a pass."""
+    validation = {"state": "BLOCKED", "reasons": ["ci_runner_not_wired_here"],
+                  "host_grade": {"verdict": "ACCEPT", "reasons": []},
+                  "publication": {"status": "dispatched", "run_id": 7},
+                  "ci_receipts": [{"run_id": 7, "reasons": ["run_not_completed"], "at": "a"},
+                                  {"run_id": 7, "reasons": [], "at": "b"}]}  # fmt: skip
+    pr = "https://github.com/o/r/pull/9"
+    conn = store.connect(db)
+    with store.tx(conn):
+        conn.execute("UPDATE incidents SET repair_status='ci_accepted_draft_open', pr_url=?", (pr,))
+        conn.execute(
+            "INSERT INTO repair_attempts (job_id, incident_id, status, context_sha256, base_sha,"
+            " agent_source_hash, validation, created_at, updated_at) VALUES"
+            " ('j','I-0001','finished','c','b','a',?,'x','y')",
+            (json.dumps(validation),),
+        )
+    conn.close()
+    state = client(db, source="development").get("/ops/state").json()
+    incident = state["incidents"][0]
+    (attempt,) = incident["repair_attempts"]
+    assert (incident["pr_url"], incident["repair_status"]) == (pr, "ci_accepted_draft_open")
+    assert (attempt["ci_run_id"], attempt["ci_receipt_reasons"]) == (7, [])
+    assert attempt["validation_state"] == "BLOCKED"  # the investigate record, unchanged
+    assert "ci_runs" not in state["unavailable"]
+    assert "host_grade" not in json.dumps(state)
