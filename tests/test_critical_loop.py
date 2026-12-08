@@ -367,8 +367,8 @@ def test_controller_rechecks_policy_at_context_boundary(tmp_path, monkeypatch):
     hits, cutoff = [], []
     real_claim = store.claim_job
 
-    def claim_then_promote(c, kind):
-        job = real_claim(c, kind)
+    def claim_then_promote(c, kind, job_id=None):
+        job = real_claim(c, kind, job_id)
         if kind == "investigate":
             time.sleep(0.01)
             _price_fail(conn, 1, flags=FLAG)  # the eval lane promotes the incident meanwhile

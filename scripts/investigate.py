@@ -191,7 +191,7 @@ def run(args) -> int:
     if drift:
         raise SystemExit(f"agent/data differ from HEAD, base_sha would be false: {drift[:5]}")
     base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    job = store.claim_job(conn, "investigate")
+    job = store.claim_job(conn, "investigate", getattr(args, "job_id", None))
     if job is None:
         print(json.dumps({"claimed": None}))
         return 0
