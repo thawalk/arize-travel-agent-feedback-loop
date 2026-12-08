@@ -284,6 +284,9 @@ def test_report_workflow_runs_only_after_a_trusted_feedback_loop_run():
     assert wf[True]["workflow_run"] == {
         "workflows": ["feedback-loop"], "types": ["completed"], "branches": ["main"]}  # fmt: skip
     assert "workflow_dispatch" in wf[True]
+    assert wf["concurrency"]["group"] == (
+        "report-repair-proposal-${{ inputs.run_id || github.event.workflow_run.id }}"
+    )
     job = wf["jobs"]["report"]
     for guard in ("github.ref == 'refs/heads/main'",
                   "github.event.workflow_run.event == 'workflow_dispatch'",

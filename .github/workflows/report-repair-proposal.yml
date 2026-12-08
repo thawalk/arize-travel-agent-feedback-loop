@@ -20,10 +20,10 @@ on:
 
 permissions: {}
 
-# ponytail: one global group, so a third run queued while one reports replaces the pending
-# second. Dispatch the dropped run by hand, or group per incident if completions pile up.
+# One group per source run, shared by both triggers. A newer pending run cancels the pending
+# one in its group, so only a duplicate report of the same source run can be dropped.
 concurrency:
-  group: report-repair-proposal
+  group: report-repair-proposal-${{ inputs.run_id || github.event.workflow_run.id }}
   cancel-in-progress: false
 
 jobs:
@@ -51,7 +51,7 @@ jobs:
       - name: Validate the input as data
         run: |
           set -euo pipefail
-          [[ "$RUN_ID" =~ ^[0-9]{1,20}$ ]]
+          [[ "$RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]  # no leading zero, the concurrency key is this ID
 
       - name: Check out trusted main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
