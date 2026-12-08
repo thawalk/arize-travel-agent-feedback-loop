@@ -26,10 +26,20 @@ Tharun can review it. Nothing here approves, readies, merges or deploys.
 Dispatch acknowledgement: current REST docs describe a 200 body with `workflow_run_id`,
 and a 204 with no body has also been documented historically. A returned run ID is
 re-read and its identity checked. A 204 is correlated by a unique `run-name` nonce among
-dispatch runs on main created since the request, with a bounded poll. Exactly one
-matching run is required, otherwise the dispatch is not marked accepted. A returned run
-ID that reads back 404 (created but not yet visible) uses the same read-only nonce
+dispatch runs on main created since the request, with a bounded poll. A returned run ID
+that reads back 404 (created but not yet visible) uses the same read-only nonce
 correlation and must match that ID. The dispatch is never sent twice.
+
+After an acknowledgement the result is one of three kinds:
+- `dispatched`: exactly one run with the full identity (workflow, pinned main, event,
+  run-name with this nonce, and the ACKed ID when there was one).
+- `pending_correlation`: acknowledged, but the run is not yet visible or its run-name is
+  not rendered yet (a title that is not any feedback-loop run-name). It carries the ACKed
+  run ID or None. The caller observes that exact ID, or the nonce, read-only and bounded.
+  It is never an acceptance and never a reason to push or dispatch again.
+- `needs_human`: an impossible identity (wrong workflow, main or event, another run-name,
+  an ID that differs from the ACK, or two runs with this name).
+A rejected dispatch (no acknowledgement) is `failed`.
 
 RestGitHub takes the credential as an explicit argument. GhLoginGitHub uses the operator's
 existing `gh` and `git` login instead, by running those tools, and never reads, extracts or
@@ -62,6 +72,8 @@ DISPATCH_INPUTS = ("incident_id", "candidate_sha", "base_sha", "patch_sha256", "
 _NONCE = re.compile(r"[0-9a-f]{16}")
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _SHA1 = re.compile(r"[0-9a-f]{40}")
+_RUN_NAME = re.compile(r"feedback-loop I-[0-9]{4} [0-9a-f]{16}")
+PENDING = "pending_correlation"
 BOT = "github-actions[bot]"
 
 
@@ -208,6 +220,16 @@ def _run_identity(run: dict, main_sha: str, name: str) -> list[str]:
     return reasons
 
 
+def _pending(reason: str, run_id: int | None) -> dict:
+    return {"status": PENDING, "reasons": [reason], "run_id": run_id}
+
+
+def title_not_rendered(run: dict) -> bool:
+    """The run-name is rendered after the run is created. Until then the title is not any
+    feedback-loop run-name. A different run-name is a wrong run, never pending."""
+    return not _RUN_NAME.fullmatch(run.get("display_title") or "")
+
+
 def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_s=10.0,
                            sleep=time.sleep, now=None) -> dict:  # fmt: skip
     name = run_name(inputs["incident_id"], inputs["nonce"])
@@ -221,6 +243,8 @@ def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_
             pass
         else:
             bad = _run_identity(run, main_sha, name)
+            if bad == ["run_name_mismatch"] and title_not_rendered(run):
+                return _pending("run_title_not_rendered", acked)
             if bad:
                 return {"status": "needs_human", "reasons": bad, "run_id": run.get("id")}
             return {"status": "dispatched", "run_id": run["id"], "run_url": run.get("html_url"),
@@ -242,7 +266,7 @@ def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_
                     "ack": 204 if acked is None else "200_correlated"}  # fmt: skip
         if attempt + 1 < attempts:
             sleep(wait_s)
-    return {"status": "failed", "reasons": ["run_not_found_after_dispatch"]}
+    return _pending("run_not_found_after_dispatch", acked)  # acknowledged, so never "failed"
 
 
 def publish(verdict: dict, gh, *, candidate_sha: str, main_sha: str, patch: bytes,

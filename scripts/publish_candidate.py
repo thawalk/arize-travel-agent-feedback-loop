@@ -6,6 +6,10 @@ argv, the environment, the Keychain or `gh` OAuth. No token means BLOCKED, exit 
     publish_candidate.py publish --owner O --repo R --verdict V.json --patch P \\
         --candidate-sha SHA --main-sha SHA --fingerprint HEX --token-stdin
     publish_candidate.py preflight --owner O --repo R --token-stdin   # read-only
+
+Exit 0 dispatched or deduplicated, 3 pending_correlation, 1 otherwise. Pending means the
+dispatch was acknowledged and its run is not bound yet. Never run publish again for it: the
+branch is already at the candidate, so a rerun would dispatch a second time.
 """
 
 import argparse
@@ -48,6 +52,8 @@ def main(argv=None, stdin=sys.stdin) -> int:
         fingerprint=args.fingerprint,
     )
     print(json.dumps(result, indent=2))
+    if result["status"] == publisher.PENDING:
+        return 3
     return 0 if result["status"] in ("dispatched", "deduplicated") else 1
 
 

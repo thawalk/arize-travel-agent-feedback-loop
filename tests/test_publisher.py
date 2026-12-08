@@ -195,7 +195,7 @@ def test_200_ack_is_reread_and_a_run_not_on_pinned_main_is_not_accepted(repo):
 @pytest.mark.parametrize(
     "runs, status, reason",
     [
-        (0, "failed", "run_not_found_after_dispatch"),
+        (0, "pending_correlation", "run_not_found_after_dispatch"),
         (2, "needs_human", "run_correlation_ambiguous"),
     ],
 )
