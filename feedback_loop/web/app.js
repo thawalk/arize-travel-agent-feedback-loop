@@ -235,7 +235,7 @@ function render() {
     el("ul", {}, state.unavailable.map((u) => el("li", {}, el("code", {}, u)))));
 
   const put = (id, ...nodes) => document.querySelector(`#${id} .body`).replaceChildren(
-    ...nodes.flat());
+    ...nodes.flat().filter((n) => n !== null && n !== undefined));
   put("incidents", renderIncidents(state.incidents));
   put("jobs", tableOf("jobs", state.jobs, [["Kind", "kind"], ["Status", "status", processStatus],
     ["Attempts", "attempts"], ["Last error", "last_error_class"],
@@ -286,10 +286,10 @@ function renderBridge(b) {
       el("dt", {}, "Last attempt"), el("dd", {}, b.last_attempt_at ? ts(b.last_attempt_at) : "—"),
       el("dt", {}, "Last error"), el("dd", {}, b.last_error_class || "—"),
       el("dt", {}, "Monitors"), el("dd", {}, b.monitors.length
-        ? b.monitors.map((m) => el("span", {}, `${m.family} `, pill(m.status),
+        ? b.monitors.map((m) => el("div", {}, `${m.family} `, pill(m.status),
           m.notifications_enabled === false ? el("span", { class: "na" }, " muted") : "",
-          m.evaluated_at ? el("span", { class: "na" }, ` AX evaluated ${ts(m.evaluated_at)}`)
-            : "", " "))
+          m.evaluated_at ? el("span", { class: "muted" }, " AX evaluated ", ts(m.evaluated_at))
+            : ""))
         : "none reported")),
     b.reasons.length ? el("ul", { class: "findings" }, b.reasons.map((r) => el("li", {}, r)))
       : null,
