@@ -175,6 +175,9 @@ def test_child_artifacts_keep_typed_metadata_and_redact_free_text(tmp_path, monk
     monkeypatch.setattr(repair, "RepairSession", Session)
     monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: object())  # no client, no socket
     monkeypatch.setattr(sys, "stdin", io.StringIO("fake-test-key\n"))
+    # main() is the child entrypoint and drops the placeholder key from its own process env.
+    # Run in-process, it would drop it for every later test, so let monkeypatch restore it.
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
     ctx = tmp_path / "ctx.json"
     ctx.write_text("{}")
     repair.main([str(ctx), str(out)])
