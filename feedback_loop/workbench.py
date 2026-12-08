@@ -319,8 +319,10 @@ def _utc(value):
 def bridge_view(read: Callable[[], dict] | None, now: dt.datetime) -> dict:
     """The AX bridge panel from the bridge's own `ax_bridge_status.v1` read model. Honest by
     construction: `connected` needs a recorded successful query, an old success is `stale`,
-    a muted or missing rate monitor is not healthy alerting, and anything unreadable is an
-    error. Only closed fields are passed through."""
+    and alerting is `healthy` (ready to alert) only when every configured rate monitor is
+    unmuted and reports triggered or cleared. Missing, muted, noData or unknown is not.
+    Anything unreadable is an error. Only closed fields are passed through. A monitor's
+    `evaluated_at` is AX's own value, shown as reported, with no cadence assumed."""
     view = {"state": "not_configured", "poll_interval_s": None, "proposed_poll_s": None,
             "last_success_at": None, "last_attempt_at": None, "last_error_class": None,
             "monitors": [], "alerting": "not_alerting", "reasons": [],
@@ -371,14 +373,19 @@ def bridge_view(read: Callable[[], dict] | None, now: dt.datetime) -> dict:
                 "notifications_enabled": m.get("notifications_enabled")
                 if isinstance(m.get("notifications_enabled"), bool) else None,
                 "status": m.get("status") if m.get("status") in (
-                    "triggered", "cleared", "noData") else "unknown"})  # fmt: skip
+                    "triggered", "cleared", "noData") else "unknown",
+                "evaluated_at": (t := _utc(m.get("evaluated_at")))
+                and t.isoformat(timespec="seconds")})  # fmt: skip
     view["monitors"] = monitors
     for family in RATE_MONITORS:
         mine = [m for m in monitors if m["family"] == family]
         if not mine:
             reasons.append(f"No AX monitor is configured for {family}.")
-        elif not any(m["notifications_enabled"] is True for m in mine):
-            reasons.append(f"The {family} AX monitor is muted: AX will not notify for it.")
+        if any(m["notifications_enabled"] is not True for m in mine):
+            reasons.append(f"A {family} AX monitor is muted: AX will not notify for it.")
+        if any(m["status"] not in ("triggered", "cleared") for m in mine):
+            reasons.append(f"A {family} AX monitor reports no data or an unknown status, so"
+                           " it cannot fire.")  # fmt: skip
     if view["state"] != "connected":
         reasons.append(f"The bridge is {view['state'].replace('_', ' ')}, not connected.")
     view["reasons"] = reasons

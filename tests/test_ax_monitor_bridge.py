@@ -10,7 +10,7 @@ import hashlib
 import pytest
 
 from feedback_loop import ax_monitor_bridge as bridge
-from feedback_loop import notify, store, worker
+from feedback_loop import notify, store, workbench, worker
 
 MID = "TW9uaXRvcjo3MDQxMzk6Q3BsbA=="  # DEMO clarification monitor ID, used offline only
 FACT = "clarification_fact_0123456789ab"
@@ -226,3 +226,29 @@ def test_repair_handoff_runs_once_per_new_incident_and_only_on_a_trusted_mapping
                 control=True, handoff=handoff)["monitors"][0]  # fmt: skip
     control_env[0].close()
     assert (out["action"], out["handoff"], len(calls)) == ("opened", "skipped_control", 1)
+
+
+def test_workbench_is_ready_to_alert_only_when_every_rate_monitor_has_a_known_unmuted_status(env):
+    conn, db, status_path, *_ = env
+    ids = {f: f"TW9uaXRvcjo{i}OkFsZXJ0" for i, f in enumerate(bridge.FAMILIES)}
+    rate = [bridge.Watch(f, ids[f], FACT) for f in bridge.FAMILIES]
+    extra = bridge.Watch("clarification", "TW9uaXRvcjo5OkR1cGU=", FACT)
+
+    def view(watches, status="cleared", muted=()):
+        def fetch(mid):
+            return {**_monitor(status, muted=mid in muted), "id": mid}
+
+        bridge.tick(conn, watches, fetch=fetch, resolve=lambda *a: [], control=False,
+                    db_path=db, status_path=status_path, now=T0)  # fmt: skip
+        return workbench.bridge_view(lambda: bridge.status(status_path), T0)
+
+    # Every native monitor has no data: the bridge reads fine but none of them can fire.
+    nodata = view(rate, "noData")
+    assert (nodata["state"], nodata["alerting"]) == ("connected", "not_alerting")
+    # A second monitor of one family is muted: that family is not ready either.
+    mixed = view([*rate, extra], muted={extra.monitor_id})
+    assert mixed["alerting"] == "not_alerting"
+    ready = view(rate)
+    assert ready["alerting"] == "healthy" and ready["reasons"] == []
+    # AX's own evaluation time is shown as reported, separate from the bridge's last poll.
+    assert {m["evaluated_at"] for m in ready["monitors"]} == {"2026-12-08T10:00:00+00:00"}

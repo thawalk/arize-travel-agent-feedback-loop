@@ -278,16 +278,18 @@ function renderBridge(b) {
     el("dl", { class: "facts" },
       el("dt", {}, "Bridge"), el("dd", {}, el("span", { class: `pill ${cls}` }, label)),
       el("dt", {}, "Alerting"), el("dd", {}, b.alerting === "healthy"
-        ? el("span", { class: "pill PASS" }, "healthy")
+        ? el("span", { class: "pill PASS" }, "ready to alert")
         : el("span", { class: "pill UNKNOWN" }, "not alerting")),
       el("dt", {}, "Poll interval"), el("dd", {}, poll),
-      el("dt", {}, "Last successful AX check"), el("dd", {}, b.last_success_at
+      el("dt", {}, "Last successful bridge poll"), el("dd", {}, b.last_success_at
         ? ts(b.last_success_at) : na("none recorded")),
       el("dt", {}, "Last attempt"), el("dd", {}, b.last_attempt_at ? ts(b.last_attempt_at) : "—"),
       el("dt", {}, "Last error"), el("dd", {}, b.last_error_class || "—"),
       el("dt", {}, "Monitors"), el("dd", {}, b.monitors.length
         ? b.monitors.map((m) => el("span", {}, `${m.family} `, pill(m.status),
-          m.notifications_enabled === false ? el("span", { class: "na" }, " muted") : "", " "))
+          m.notifications_enabled === false ? el("span", { class: "na" }, " muted") : "",
+          m.evaluated_at ? el("span", { class: "na" }, ` AX evaluated ${ts(m.evaluated_at)}`)
+            : "", " "))
         : "none reported")),
     b.reasons.length ? el("ul", { class: "findings" }, b.reasons.map((r) => el("li", {}, r)))
       : null,
