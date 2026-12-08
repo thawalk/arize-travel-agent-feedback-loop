@@ -24,9 +24,17 @@ Per configured monitor, each poll:
   incident's unsent email is held (outbox status `held_muted`) until AX is unmuted.
   Only control mode overrides mute, and only for CONTROL_MONITORS on a separate DB.
 - Failing turns come from an injected `resolve(family, window_start, window_end)` callback
-  that reads the app's own fact ledger (AX filtered export cannot see eval columns). Its
-  turn, trace and root span IDs are listed in the email as evidence. No repair job is
-  queued: rate families are not auto-investigate in store policy, a human reviews.
+  that reads the app's own fact ledger (AX filtered export cannot see eval columns). The
+  window is AX's 24h ending at the monitor's evaluatedAt, and each row must carry its root
+  turn time `turn_at` inside it (not the time the fact was written, so an old turn exported
+  late is not counted in a new window). A row outside the window or malformed makes the
+  whole mapping untrusted. The result is a local correlation, not AX's exact contributing
+  rows: an SDK ack does not prove AX counted a row.
+- Repair is not decided here. Only for a NEW incident, never in control mode, and only with
+  a trusted non-empty mapping, the bridge calls the injected `handoff(conn, incident_id,
+  family, turns)` once. The app's adapter maps the turns to its own occurrences and applies
+  the existing repair gate (security and unsupported context stay human only). With no
+  handoff configured, which is the default, the incident is for a human.
 
 The bridge keeps one small durable status file, the workbench read model (`status`,
 schema ax_bridge_status.v1). `poll_interval_s` is how often the bridge reads AX monitor
@@ -64,6 +72,7 @@ _MONITOR_ID = re.compile(r"[A-Za-z0-9+/]{8,120}={0,2}")
 _EVAL = re.compile(r"[A-Za-z0-9_]{1,100}")
 _ID = {"turn_id": re.compile(r"[0-9a-f-]{36}"), "trace_id": re.compile(r"[0-9a-f]{32}"),
        "root_span_id": re.compile(r"[0-9a-f]{16}")}  # fmt: skip
+_OUTCOME = re.compile(r"[a-z][a-z_]{0,39}")  # handoff result is a closed code, never text
 
 
 @dataclass(frozen=True)
@@ -184,21 +193,49 @@ def _open_incident(conn, key: str):
                         " status='open'", (fp,)).fetchone()  # fmt: skip
 
 
+def _turn_at(value) -> dt.datetime | None:
+    try:
+        t = dt.datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return t if t.tzinfo else None
+
+
 def _failing_turns(resolve, family, start, end) -> tuple[list[dict], str]:
-    """Trusted local mapping from the resolver callback. A failure is recorded, never
-    guessed, and never blocks the alert itself (AX owns the rate)."""
+    """Local mapping from the resolver callback, trusted only when every row is well formed
+    and its root turn time lies in (start, end]. A failure is recorded, never guessed, and
+    never blocks the alert itself (AX owns the rate)."""
+    lo, hi = dt.datetime.fromisoformat(start), dt.datetime.fromisoformat(end)
     try:
         turns = list(resolve(family, start, end))
     except Exception:  # noqa: BLE001  callback boundary: record a class, no text
         return [], "resolver_error"
     clean = []
     for t in turns:
-        if not isinstance(t, dict) or not all(
-            isinstance(t.get(k), str) and rx.fullmatch(t[k]) for k, rx in _ID.items()
+        at = _turn_at(t.get("turn_at")) if isinstance(t, dict) else None
+        if (
+            at is None
+            or not lo < at <= hi
+            or not all(isinstance(t.get(k), str) and rx.fullmatch(t[k]) for k, rx in _ID.items())
         ):
             return [], "resolver_invalid"
-        clean.append({k: t[k] for k in _ID})
+        clean.append({**{k: t[k] for k in _ID}, "turn_at": _iso(at)})
     return clean, "resolved" if clean else "resolved_none"
+
+
+def _handoff(handoff, conn, incident_id, family, turns, resolution, control) -> str:
+    """Once per new incident. Every skip leaves the incident with a human."""
+    if control:
+        return "skipped_control"
+    if handoff is None:
+        return "not_configured"
+    if resolution != "resolved":
+        return "skipped_untrusted_mapping"
+    try:
+        out = handoff(conn, incident_id, family, [dict(t) for t in turns])
+    except Exception:  # noqa: BLE001  callback boundary: record a class, no text
+        return "handoff_error"
+    return out if isinstance(out, str) and _OUTCOME.fullmatch(out) else "handoff_invalid"
 
 
 def _message(watch, m, control, turns, resolution, start, end) -> tuple[str, str]:
@@ -214,10 +251,11 @@ def _message(watch, m, control, turns, resolution, start, end) -> tuple[str, str
         f"AX value: pass rate {m['latestComputedValue']:.4f} < {m['threshold']}"
         f" (fail rate > {rate_monitor.THRESHOLD:.0%}, unknown excluded)",
         f"Window: {start} to {end} (UTC, moving 24h ending at evaluation)",
-        f"Failing turns from local records: {resolution}, {len(turns)} listed",
-        *(f"  turn {t['turn_id']} trace {t['trace_id']} root span {t['root_span_id']}"
-          for t in turns[:20]),
-        "Repair: rate families are not auto-repaired, a human reviews.",
+        f"Local correlation from the app fact ledger: {resolution}, {len(turns)} failing"
+        " turns by root turn time in this window. Not AX's exact contributing rows.",
+        *(f"  turn {t['turn_id']} at {t['turn_at']} trace {t['trace_id']} root span"
+          f" {t['root_span_id']}" for t in turns[:20]),
+        "Repair: decided after this alert by the app's existing repair gate, human by default.",
         "AX ingestion lag and monitor cadence apply. This is not an immediate alert.",
         "One email per trigger episode. A clear then re-breach opens a new incident.",
     ]  # fmt: skip
@@ -237,7 +275,7 @@ def _hold(conn, incident_id: str, hold: bool) -> int:
             " AND status='held_muted'", (store.now(), incident_id)).rowcount  # fmt: skip
 
 
-def _step(conn, watch, m, *, control, resolve) -> dict:
+def _step(conn, watch, m, *, control, resolve, handoff) -> dict:
     key = _key(watch, control)
     open_ = _open_incident(conn, key)
     if m.get("status") == "cleared" and m.get("isTriggered") is False:
@@ -269,8 +307,12 @@ def _step(conn, watch, m, *, control, resolve) -> dict:
         conn, key=key, rule=f"ax_{'control' if control else 'rate'}_{watch.family}",
         rule_version=watch.fact_eval, severity="CONTROL" if control else "QUALITY",
         subject=subject, body=body)  # fmt: skip
-    return {"action": "opened" if opened else "open_unchanged", "resolution": resolution,
-            "incident": opened[0] if opened else None}  # fmt: skip
+    if not opened:
+        return {"action": "open_unchanged", "incident": None}
+    result = _handoff(handoff, conn, opened[0], watch.family, turns, resolution, control)
+    out = {"action": "opened", "incident": opened[0], "resolution": resolution,
+           "handoff": result}  # fmt: skip
+    return {**out, "degraded": result} if result in ("handoff_error", "handoff_invalid") else out
 
 
 def config_error(status_path: Path, reason: str, base: dict) -> dict:
@@ -289,11 +331,13 @@ def tick(
     control: bool,
     db_path: Path,
     status_path: Path,
+    handoff=None,
     interval_s: float = POLL_S,
     now: dt.datetime | None = None,
 ) -> dict:
     """One poll of every watched monitor. `fetch(monitor_id)` returns the GraphQL Monitor
-    node or None and raises on transport failure. Never raises for one monitor's failure.
+    node or None and raises on transport failure. `handoff` is the optional repair handoff
+    (None: human only). Never raises for one monitor's failure.
     Returns the new status plus `degraded`, the reason codes needing a human."""
     now = now or dt.datetime.now(dt.UTC)
     prev = status(status_path)
@@ -325,7 +369,9 @@ def tick(
         if bad:
             monitors.append({**row, "read": "config_error", "reason": bad})
             continue
-        monitors.append({**row, **_step(conn, w, m, control=control, resolve=resolve)})
+        monitors.append(
+            {**row, **_step(conn, w, m, control=control, resolve=resolve, handoff=handoff)}
+        )
     degraded = [f"{r['family']}:{r.get('reason') or r.get('degraded')}" for r in monitors
                 if r["read"] != "ok" or r.get("degraded")]  # fmt: skip
     reads = {r["read"] for r in monitors}

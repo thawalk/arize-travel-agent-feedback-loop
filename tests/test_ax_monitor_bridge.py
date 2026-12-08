@@ -16,7 +16,7 @@ MID = "TW9uaXRvcjo3MDQxMzk6Q3BsbA=="  # DEMO clarification monitor ID, used offl
 FACT = "clarification_fact_0123456789ab"
 WATCH = bridge.Watch("clarification", MID, FACT)
 TURN = {"turn_id": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f", "trace_id": "a" * 32,
-        "root_span_id": "b" * 16, "session_id": "s", "label": "fail"}  # fmt: skip
+        "root_span_id": "b" * 16, "turn_at": "2026-12-08T09:00:00+00:00"}  # fmt: skip
 T0 = dt.datetime(2026, 12, 8, 10, 5, tzinfo=dt.UTC)
 
 
@@ -74,11 +74,16 @@ def env(tmp_path, monkeypatch):
     conn.close()
 
 
-def _monitor(status="triggered", *, muted=False, source=FACT, evaluated="2026-12-08T10:00:00Z"):
-    filters = [("parent_id", ["NULL"]), ("attributes.feedback_loop.traffic_class", ["live"]),
-               (f"eval.{source}.label", ["pass", "fail"])]  # fmt: skip
+def _monitor(
+    status="triggered", *, muted=False, source=FACT, evaluated="2026-12-08T10:00:00Z", mid=MID
+):
+    control = mid in bridge.CONTROL_MONITORS
+    filters = [("parent_id", ["NULL"]), ("attributes.feedback_loop.traffic_class",
+               ["capability_probe" if control else "live"])]  # fmt: skip
+    if not control:
+        filters.append((f"eval.{source}.label", ["pass", "fail"]))
     return {
-        "id": MID, "status": status, "isTriggered": status == "triggered",
+        "id": mid, "status": status, "isTriggered": status == "triggered",
         "notificationsEnabled": not muted, "evaluatedAt": evaluated, "latestComputedValue": 0.9,
         "threshold": 0.95, "operator": "lessThan", "dataQualityMetric": "avg",
         "primaryMetricWindow": {"type": "moving", "windowLengthMs": 86_400_000,
@@ -89,7 +94,16 @@ def _monitor(status="triggered", *, muted=False, source=FACT, evaluated="2026-12
     }  # fmt: skip
 
 
-def _tick(env, monitor, minutes, *, resolve=lambda *a: [TURN], watches=(WATCH,), control=False):
+def _tick(
+    env,
+    monitor,
+    minutes,
+    *,
+    resolve=lambda *a: [TURN],
+    watches=(WATCH,),
+    control=False,
+    handoff=None,
+):
     conn, db, status, *_ = env
 
     def fetch(mid):
@@ -99,7 +113,7 @@ def _tick(env, monitor, minutes, *, resolve=lambda *a: [TURN], watches=(WATCH,),
 
     now = T0 + dt.timedelta(minutes=minutes)
     return bridge.tick(conn, list(watches), fetch=fetch, resolve=resolve, control=control,
-                       db_path=db, status_path=status, now=now)  # fmt: skip
+                       db_path=db, status_path=status, now=now, handoff=handoff)  # fmt: skip
 
 
 def test_one_email_per_trigger_episode_and_rebreach_opens_a_new_one(env):
@@ -167,3 +181,48 @@ def test_mute_failures_and_raw_native_sources_never_notify(env):
                  " VALUES ('t', 'live', '{}', 'x')")  # fmt: skip
     assert _tick(env, _monitor(), 8, watches=(control,), control=True)["last_error_class"] == (
         "control_db_has_live_turns")  # fmt: skip
+
+
+def test_repair_handoff_runs_once_per_new_incident_and_only_on_a_trusted_mapping(env):
+    calls = []
+
+    def handoff(conn, incident_id, family, turns):
+        calls.append((incident_id, family, turns))
+        return "queued"
+
+    # Muted: no incident, so no handoff. Repeated polls of one episode: one call.
+    _tick(env, _monitor(muted=True), 0, handoff=handoff)
+    first = _tick(env, _monitor(), 1, handoff=handoff)["monitors"][0]
+    _tick(env, _monitor(), 2, handoff=handoff)
+    assert first["handoff"] == "queued" and len(calls) == 1
+    assert calls[0][1:] == ("clarification", [{k: TURN[k] for k in
+                            ("turn_id", "trace_id", "root_span_id", "turn_at")}])  # fmt: skip
+
+    # A turn outside AX's window (an old turn whose fact was written late) is untrusted:
+    # the alert still opens for a human, the handoff is skipped.
+    old = {**TURN, "turn_at": "2026-12-07T09:00:00+00:00"}
+    _tick(env, _monitor("cleared"), 3, handoff=handoff)
+    second = _tick(env, _monitor(evaluated="2026-12-08T12:00:00Z"), 4, handoff=handoff,
+                   resolve=lambda *a: [old])["monitors"][0]  # fmt: skip
+    assert (second["action"], second["resolution"], second["handoff"]) == (
+        "opened", "resolver_invalid", "skipped_untrusted_mapping")  # fmt: skip
+    assert len(calls) == 1
+
+    # A failing adapter is degraded for a human, and the email is still queued.
+    def broken(*_):
+        raise RuntimeError("adapter detail")
+
+    _tick(env, _monitor("cleared"), 5)
+    third = _tick(env, _monitor(evaluated="2026-12-08T14:00:00Z"), 6, handoff=broken)
+    assert third["degraded"] == ["clarification:handoff_error"]
+    conn = env[0]
+    assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 3
+
+    # CONTROL is never handed to repair, even when a handoff is passed in.
+    control_db = env[1].parent / "control.sqlite3"
+    control_env = (store.connect(control_db), control_db, env[1].parent / "c.json", [], None)
+    control = bridge.Watch("clarification", next(iter(bridge.CONTROL_MONITORS)), FACT)
+    out = _tick(control_env, _monitor(mid=control.monitor_id), 7, watches=(control,),
+                control=True, handoff=handoff)["monitors"][0]  # fmt: skip
+    control_env[0].close()
+    assert (out["action"], out["handoff"], len(calls)) == ("opened", "skipped_control", 1)

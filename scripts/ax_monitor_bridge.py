@@ -7,8 +7,11 @@
     uv run python scripts/ax_monitor_bridge.py --once --control --db <own control DB> \\
         --status <own status file> --watch clarification=<CONTROL monitor id>
 
-Only a GraphQL read query is sent to AX, with the project key read from Keychain into
-memory. Email goes through the existing outbox, which the serve worker delivers.
+Without --repair-handoff every incident is for a human. With it, a new incident with a
+trusted failing-turn mapping is offered once to store.monitor_repair_handoff (A's adapter),
+which applies the existing repair gate.
+Only a GraphQL read query is sent to AX, with the project key read from Keychain into memory.
+Email goes through the existing outbox, which the serve worker delivers.
 The expected fact eval comes from feedback_loop.ax_facts (source-owned policy identity).
 Control mode watches only the allowlisted CONTROL monitor and its synthetic eval, on its own
 DB and status file, and may override AX mute for it. It never touches production state.
@@ -74,10 +77,14 @@ def main(argv=None) -> int:
     parser.add_argument("--status", type=Path, default=bridge.STATUS_PATH)
     parser.add_argument("--interval", type=float, default=bridge.POLL_S)
     parser.add_argument("--control", action="store_true")
+    parser.add_argument("--repair-handoff", action="store_true",
+                        help="offer new incidents to the app's existing repair gate")  # fmt: skip
     args = parser.parse_args(argv)
 
     if args.interval < 5:
         parser.error("--interval below 5 s would only hammer AX, its monitors evaluate far slower")
+    if args.control and args.repair_handoff:
+        parser.error("--repair-handoff is production only, CONTROL data is never repaired")
     if args.control and (Path(args.status).resolve() == bridge.STATUS_PATH.resolve()
                          or Path(args.db).resolve() == store.DB_PATH.resolve()):  # fmt: skip
         parser.error("--control needs its own --db and --status")
@@ -111,6 +118,9 @@ def main(argv=None) -> int:
             watches.append(bridge.Watch(family, monitor_id, name))
     except ValueError:
         return refuse("watch_config_invalid")
+    handoff = getattr(store, "monitor_repair_handoff", None) if args.repair_handoff else None
+    if args.repair_handoff and handoff is None:
+        return refuse("repair_handoff_unavailable")
     key = _key()
     if key is None:
         return refuse("ax_key_unavailable")
@@ -119,7 +129,7 @@ def main(argv=None) -> int:
     try:
         while True:
             out = bridge.tick(conn, watches, fetch=fetch, resolve=resolve, control=args.control,
-                              db_path=args.db, status_path=args.status,
+                              db_path=args.db, status_path=args.status, handoff=handoff,
                               interval_s=args.interval)  # fmt: skip
             print(json.dumps(out, sort_keys=True), flush=True)
             if args.once:
