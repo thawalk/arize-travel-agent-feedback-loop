@@ -252,3 +252,18 @@ def test_workbench_is_ready_to_alert_only_when_every_rate_monitor_has_a_known_un
     assert ready["alerting"] == "healthy" and ready["reasons"] == []
     # AX's own evaluation time is shown as reported, separate from the bridge's last poll.
     assert {m["evaluated_at"] for m in ready["monitors"]} == {"2026-12-08T10:00:00+00:00"}
+
+
+def test_a_bad_evaluated_at_is_one_monitor_error_and_the_poll_goes_on(env):
+    conn, db, status_path, *_ = env
+    good = bridge.Watch("helpfulness", "TW9uaXRvcjo4Okdvb2Q=", FACT)
+    for bad in ("2026-12-08T10:00:00", "not-a-time"):  # naive, never machine local time
+        out = bridge.tick(conn, [WATCH, good], fetch=lambda mid, bad=bad: {
+            **_monitor(evaluated=bad if mid == MID else "2026-12-08T10:00:00Z"), "id": mid},
+            resolve=lambda *a: [], control=False, db_path=db, status_path=status_path,
+            now=T0)  # fmt: skip
+        first, second = out["monitors"]
+        assert (first["read"], first["reason"], first["evaluated_at"]) == (
+            "error", "ax_evaluated_at_invalid", None)  # fmt: skip
+        assert second["action"] in ("opened", "open_unchanged") and out["state"] == "error"
+    assert [r[0] for r in conn.execute("SELECT rule FROM incidents")] == ["ax_rate_helpfulness"]

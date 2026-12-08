@@ -299,7 +299,7 @@ def _step(conn, watch, m, *, control, resolve, handoff) -> dict:
         released = _hold(conn, open_["incident_id"], False)
         return {"action": "released" if released else "open_unchanged",
                 "incident": open_["incident_id"]}  # fmt: skip
-    end = dt.datetime.fromisoformat(m["evaluatedAt"].replace("Z", "+00:00"))
+    end = _turn_at(m["evaluatedAt"])  # timezone-aware, checked in tick
     start, end = _iso(end - rate_monitor.WINDOW), _iso(end)
     turns, resolution = _failing_turns(resolve, watch.family, start, end)
     subject, body = _message(watch, m, control, turns, resolution, start, end)
@@ -368,6 +368,12 @@ def tick(
         bad = check_source(m, w, control=control)
         if bad:
             monitors.append({**row, "read": "config_error", "reason": bad})
+            continue
+        if m.get("evaluatedAt") is not None and _turn_at(m["evaluatedAt"]) is None:
+            # Validate before converting: a malformed or naive time never takes the machine's
+            # local zone and never stops the other monitors' reads.
+            monitors.append({**row, "evaluated_at": None, "read": "error",
+                             "reason": "ax_evaluated_at_invalid"})  # fmt: skip
             continue
         monitors.append(
             {**row, **_step(conn, w, m, control=control, resolve=resolve, handoff=handoff)}
