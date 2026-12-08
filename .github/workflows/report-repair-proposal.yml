@@ -1,27 +1,44 @@
-# Manual, report-only. Opens one draft PR for a finished feedback-loop run whose sealed
-# verdict is BLOCKED only by inconclusive coverage, titled and described as NOT ACCEPTED.
+# Report-only. Opens one draft PR for a finished feedback-loop run whose sealed verdict is
+# BLOCKED only by inconclusive coverage, titled and described as NOT ACCEPTED. It runs after
+# every successful feedback-loop run dispatched on main, where the helper's --auto skips any
+# verdict that is not eligible without posting, and by hand for an older run.
 # It does not grade, post statuses, approve, ready, merge or deploy. A passing run is
 # left to feedback-loop.yml. Only trusted main is checked out. The candidate is fetched
 # as git objects by the helper and never checked out or executed.
 name: report-repair-proposal
-run-name: report-repair-proposal ${{ inputs.run_id }}
+run-name: report-repair-proposal ${{ inputs.run_id || github.event.workflow_run.id }}
 
 on:
+  # Fires for runs that complete after this file is on main, never for earlier runs.
+  workflow_run:
+    workflows: [feedback-loop]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       run_id: { description: "Completed feedback-loop run ID", required: true, type: string }
 
 permissions: {}
 
+# One group per source run, shared by both triggers. A newer pending run cancels the pending
+# one in its group, so only a duplicate report of the same source run can be dropped.
 concurrency:
-  group: report-repair-proposal
+  group: report-repair-proposal-${{ inputs.run_id || github.event.workflow_run.id }}
   cancel-in-progress: false
 
 jobs:
   report:
+    # The payload only names the run. The helper re-reads it by ID and re-checks its repo,
+    # workflow, event, branch and completion before reading anything else.
     if: >-
       github.repository == 'thawalk/arize-travel-agent-feedback-loop'
-      && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && github.ref == 'refs/heads/main'
+      && (github.event_name == 'workflow_dispatch'
+        || (github.event_name == 'workflow_run'
+          && github.event.workflow_run.event == 'workflow_dispatch'
+          && github.event.workflow_run.head_repository.full_name == github.repository
+          && github.event.workflow_run.path == '.github/workflows/feedback-loop.yml'
+          && github.event.workflow_run.conclusion == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -29,12 +46,12 @@ jobs:
       actions: read
       pull-requests: write
     env:
-      RUN_ID: ${{ inputs.run_id }}
+      RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
     steps:
       - name: Validate the input as data
         run: |
           set -euo pipefail
-          [[ "$RUN_ID" =~ ^[0-9]{1,20}$ ]]
+          [[ "$RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]  # no leading zero, the concurrency key is this ID
 
       - name: Check out trusted main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,4 +76,8 @@ jobs:
         working-directory: trusted
         env:
           GH_TOKEN: ${{ github.token }}
-        run: uv run --frozen --no-dev python scripts/report_repair_proposal.py --run-id "$RUN_ID"
+        run: |
+          set -euo pipefail
+          auto=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then auto=(--auto); fi
+          uv run --frozen --no-dev python scripts/report_repair_proposal.py --run-id "$RUN_ID" "${auto[@]}"

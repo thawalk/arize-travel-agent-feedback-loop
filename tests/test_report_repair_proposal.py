@@ -4,9 +4,11 @@ import io
 import json
 import subprocess
 import zipfile
+from pathlib import Path
 
 import pytest
 import report_repair_proposal as rrp
+import yaml
 from test_publisher import PATCH, git, merged, repo  # noqa: F401  (fixtures)
 
 from feedback_loop import candidate_grade as cg
@@ -240,3 +242,57 @@ def test_artifact_size_is_checked_before_the_zip_is_downloaded(fake_gh, capsys, 
     assert rrp.main(["--run-id", "1", "--dry-run"]) == (0 if ok else 1)
     assert ("artifact_size_out_of_bounds" in capsys.readouterr().out) is not ok
     assert len(api["downloads"]) == (1 if ok else 0)
+
+
+@pytest.mark.parametrize("over", [
+    {"verdict": "ACCEPT", "blocking_reasons": []},  # the normal path already opened its PR
+    {"blocking_reasons": ["inconclusive:HX", "unit_failed"]},
+    {"regression": {"base": "passed", "candidate": "passed"}},
+])  # fmt: skip
+def test_auto_mode_skips_a_sealed_outcome_that_is_not_eligible(fake_gh, capsys, over):
+    api, created = fake_gh
+    api["zip"] = zipped(verdict(**over))
+    assert rrp.main(["--run-id", "1", "--auto"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "skipped_not_eligible"
+    assert rrp.main(["--run-id", "1"]) == 1  # a manual dispatch still refuses loudly
+    assert created == []
+
+
+def test_auto_mode_still_fails_on_a_binding_or_candidate_problem(fake_gh, capsys, monkeypatch):
+    api, created = fake_gh
+    api["zip"] = zipped(verdict(base_sha="b" * 40))  # sealed, but not this run's main
+    assert rrp.main(["--run-id", "1", "--auto"]) == 1
+    assert "verdict_base_is_not_run_head" in capsys.readouterr().out
+    api["zip"] = zipped(verdict())
+    monkeypatch.setattr(rrp, "candidate_reasons", lambda r, b, s: ["path_not_allowed:x"])
+    assert rrp.main(["--run-id", "1", "--auto"]) == 1
+    assert created == []
+
+
+def test_auto_mode_opens_an_eligible_draft_once_then_deduplicates(fake_gh, capsys):
+    api, created = fake_gh
+    assert rrp.main(["--run-id", "1", "--auto"]) == 0
+    api[PULLS] = [bot_pr()]  # a second completion event for the same run
+    assert rrp.main(["--run-id", "1", "--auto"]) == 0
+    out = capsys.readouterr().out
+    assert '"draft_opened"' in out and '"deduplicated"' in out and len(created) == 1
+
+
+def test_report_workflow_runs_only_after_a_trusted_feedback_loop_run():
+    path = Path(__file__).parents[1] / ".github/workflows/report-repair-proposal.yml"
+    wf = yaml.safe_load(path.read_text())
+    assert wf[True]["workflow_run"] == {
+        "workflows": ["feedback-loop"], "types": ["completed"], "branches": ["main"]}  # fmt: skip
+    assert "workflow_dispatch" in wf[True]
+    assert wf["concurrency"]["group"] == (
+        "report-repair-proposal-${{ inputs.run_id || github.event.workflow_run.id }}"
+    )
+    job = wf["jobs"]["report"]
+    for guard in ("github.ref == 'refs/heads/main'",
+                  "github.event.workflow_run.event == 'workflow_dispatch'",
+                  "github.event.workflow_run.head_repository.full_name == github.repository",
+                  "github.event.workflow_run.path == '.github/workflows/feedback-loop.yml'",
+                  "github.event.workflow_run.conclusion == 'success'"):  # fmt: skip
+        assert guard in job["if"]
+    assert set(job["permissions"]) == {"contents", "actions", "pull-requests"}
+    assert "statuses" not in job["permissions"]

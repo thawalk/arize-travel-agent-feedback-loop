@@ -6,10 +6,15 @@ against that verdict, and opens at most one draft PR as github-actions[bot]. It 
 regrades, reseals, posts statuses, approves, readies or merges. An ACCEPT verdict is
 refused because the original workflow already opens that PR itself.
 
+`--auto` is how the workflow runs after each completed feedback-loop run. It skips, without
+posting, a sealed verdict that is simply not eligible (ACCEPT or any other blocker). Problems
+with the run, the artifact, the seal's binding to the run, the candidate or an existing PR
+still fail as in a manual run.
+
 Only the coarse repair view reaches the PR body: DEV counts and one protected-set signal,
 never held-out case IDs, prompts or findings.
 
-    python scripts/report_repair_proposal.py --run-id 47892496489 [--dry-run]
+    python scripts/report_repair_proposal.py --run-id 47892496489 [--dry-run] [--auto]
 """
 
 import argparse
@@ -37,6 +42,10 @@ MEMBER = re.compile(r"([0-9a-f]{64})(\.json|\.repair\.json|\.evidence\.jsonl)")
 BOT = "github-actions[bot]"
 MAX_ZIP = 16 * 1024 * 1024  # compressed download cap, room for the evidence sidecar
 MAX_MEMBER = 2 * 1024 * 1024  # each of the two sealed JSON members that are read
+# Eligibility reasons that mean the verdict is not this run's trusted verdict. Any other
+# reason is the grader's own sealed outcome, which `--auto` may skip.
+BINDING = {"verdict_seal_invalid", "verdict_incident_not_run_incident",
+           "verdict_base_is_not_run_head", "repair_view_does_not_match_verdict"}  # fmt: skip
 
 
 def gh_api(path: str, *, raw: bool = False):
@@ -220,6 +229,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-id", required=True)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--auto", action="store_true")
     args = ap.parse_args(argv)
     if not re.fullmatch(r"[0-9]{1,20}", args.run_id):
         return _out({"status": "refused", "reasons": ["run_id_invalid"]})
@@ -247,6 +257,8 @@ def main(argv=None) -> int:
     except (ValueError, zipfile.BadZipFile, json.JSONDecodeError) as exc:
         return _out({"status": "refused", "reasons": [str(exc)[:60]]})
     if bad := eligibility(verdict, repair, run):
+        if args.auto and not BINDING & set(bad):
+            return _out({"status": "skipped_not_eligible", "reasons": bad})
         return _out({"status": "refused", "reasons": bad})
     head = f"repair/{incident}"
     candidate_sha = gh_api(f"repos/{REPO}/git/ref/heads/{head}")["object"]["sha"]
@@ -303,7 +315,8 @@ def _fetch(root: Path, head: str) -> str:
 
 def _out(result: dict) -> int:
     print(json.dumps(result, indent=2))
-    return 0 if result["status"] in ("draft_opened", "deduplicated", "eligible_dry_run") else 1
+    ok = ("draft_opened", "deduplicated", "eligible_dry_run", "skipped_not_eligible")
+    return 0 if result["status"] in ok else 1
 
 
 if __name__ == "__main__":
