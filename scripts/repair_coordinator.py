@@ -28,13 +28,20 @@ repair_status. A green workflow alone is never acceptance, and nothing is ever l
 merged or repaired.
 Only repair_view fields reach repair_attempts.validation. Staff verdicts stay in the run dir.
 
+An acknowledged dispatch stays open until a terminal receipt: `dispatched` (run identity
+bound) or `pending_correlation` (publisher.PENDING: the ACKed run ID, or none, whose run is
+not visible or whose run-name is not rendered yet). observe() reads that exact ID, or finds
+it once by the stored nonce, read-only. A missing run or an unrendered title stays pending.
+A wrong hard identity is needs_human. CI_TIMEOUT_S from publish_started is needs_human,
+never green. Nothing here pushes or dispatches again for an open run.
+
 Lane is the same two steps inside the worker, with no human command between them. One
-controller per out root (an flock). While a dispatched run is open it only observes that
-run, at most once per CI_POLL_S, until a terminal receipt or CI_TIMEOUT_S, which goes to
-needs_human and is never green. Otherwise it peeks SQLite for a due job and makes no GitHub
-call when there is none. Any refusal, stop or error holds the lane until the worker is
-restarted. Stopping the worker during a paid step leaves an unfinished journal (needs_human
-at the next start) and does not kill a child process that is already running.
+controller per out root (an flock). While a dispatch is open it only observes that run, at
+most once per CI_POLL_S, and starts no new paid step (`run` refuses then too). Otherwise
+it peeks SQLite for a due job and makes no GitHub call when there is none. Any refusal,
+stop or error holds the lane until the worker is restarted. Stopping the worker during a
+paid step leaves an unfinished journal (needs_human at the next start) and does not kill a
+child process that is already running.
 """
 
 import feedback_loop  # noqa: F401, I001  must run before any agent import (env scrub)
@@ -63,7 +70,8 @@ OWNER, REPO_NAME = rrp.REPO.split("/")
 REMOTE = f"https://github.com/{rrp.REPO}.git"
 FROZEN = Path("evals/frozen/grader.json")
 BASE_GRADES = Path("evals/frozen/base_grades")
-TERMINAL = {"stopped", "needs_human", "published", "ci_synced"}
+TERMINAL = {"stopped", "needs_human", "published", "correlated", "ci_synced"}
+OPEN = ("dispatched", publisher.PENDING)  # acknowledged dispatches, observed to a receipt
 CI_POLL_S = 60.0  # read-only GitHub checks of an open run, at most one a minute
 CI_TIMEOUT_S = 3 * 3600.0  # ponytail: fixed bound, a slower run goes to a human
 LANE_IDLE_S = 5.0  # SQLite peek interval when idle
@@ -211,6 +219,9 @@ def run(args) -> int:
     settled = settle_unfinished(conn, out_root)
     if settled:
         print(json.dumps({"status": "needs_human", "unfinished": settled}))
+        return 1
+    if open_dispatches(out_root):  # observe it first (sync-ci or the lane), never stack work
+        print(json.dumps({"status": "refused_open_dispatch", "runs": open_dispatches(out_root)}))
         return 1
     gh = github()
     main_sha, reasons = main_reasons(gh)
@@ -385,11 +396,12 @@ def run(args) -> int:
             fingerprint=fingerprint,
             root=ROOT,
             nonce=nonce,
+            attempts=1,  # one read here, observe() correlates read-only from the journal
         )
     except Exception:  # noqa: BLE001  recorded for a human, never retried
         result = {"status": "exception", "reasons": ["publish_raised"]}
     journal(run_dir, "published", result=result)
-    ok = result["status"] == "dispatched"
+    ok = result["status"] in OPEN
     writeback(
         conn,
         job["job_id"],
@@ -411,89 +423,116 @@ def git_diff(base: str, head: str) -> bytes:
 
 
 def dispatched(run_dir: Path) -> dict | None:
-    """The journal's dispatch result while it still has no terminal CI receipt."""
-    done = phases(run_dir)
-    if not done or done[-1]["phase"] != "published":
-        return None
-    result = done[-1].get("result") or {}
-    return result if result.get("status") == "dispatched" else None
+    """The journal's acknowledged dispatch result while it has no terminal CI receipt."""
+    done = {p["phase"]: p for p in phases(run_dir)}
+    result = (done.get("published") or {}).get("result") or {}
+    return None if "ci_synced" in done or result.get("status") not in OPEN else result
+
+
+def open_dispatches(out_root: Path) -> list[str]:
+    return [d.name for d in sorted(out_root.iterdir()) if d.is_dir() and dispatched(d)]
 
 
 def observe(conn, run_dir: Path) -> dict:
-    """One bounded read of the journaled dispatch. A terminal result is written back with a
-    new receipt and journaled as ci_synced. A run still in progress changes nothing."""
+    """One bounded read of the journaled open dispatch. A terminal result is written back
+    with a new receipt and journaled as ci_synced. A pending one changes nothing, until
+    CI_TIMEOUT_S, which is needs_human."""
+    result = dispatched(run_dir)
+    if result is None:
+        raise SystemExit("this journal has no open dispatch")
     done = {p["phase"]: p for p in phases(run_dir)}
-    result = (done.get("published") or {}).get("result") or {}
-    if result.get("status") != "dispatched":
-        raise SystemExit("this journal has no dispatched run")
     incident, main_sha = done["preflight"]["incident_id"], done["preflight"]["main_sha"]
-    cand, run_id = done["candidate"]["candidate_sha"], int(result["run_id"])
-    nonce, branch = done["publish_started"]["nonce"], publisher.branch_for(incident)
-    run = api(f"repos/{rrp.REPO}/actions/runs/{run_id}")
-    reasons = rrp.run_reasons(run, run_id)
-    if "run_not_completed" in reasons:
-        return {"status": "pending", "run_id": run_id}
-    if (
-        run.get("display_title") != publisher.run_name(incident, nonce)
-        or run.get("head_sha") != main_sha
-    ):
-        reasons.append("run_is_not_this_dispatch")
-    statuses = api(f"repos/{rrp.REPO}/commits/{cand}/statuses?per_page=100")
-    reasons += er.status_reasons(
-        statuses, run.get("html_url"), {"unit": "success", "gate": "success"}
-    )
-    art, data = er.download(api, run_id, incident, nonce)
-    ci_sha = None
-    if art is None:
-        reasons.append(data)
-    else:
+    cand, nonce = done["candidate"]["candidate_sha"], done["publish_started"]["nonce"]
+    name, branch = publisher.run_name(incident, nonce), publisher.branch_for(incident)
+    started = dt.datetime.fromisoformat(done["publish_started"]["at"])
+    run_id = (done.get("correlated") or {}).get("run_id") or result.get("run_id")
+
+    def finish(status, repair_status, reasons, pr_url=None, ci_sha=None):
+        receipt = {"run_id": run_id, "nonce": nonce, "candidate_sha": cand, "main_sha": main_sha,
+                   "ci_verdict_sha256": ci_sha, "reasons": reasons, "at": store.now()}  # fmt: skip
+        writeback(conn, done["preflight"]["job_id"], incident, repair_status, pr_url=pr_url,
+                  ci_receipts=receipt)  # fmt: skip
+        journal(run_dir, "ci_synced", status=status, reasons=reasons)
+        return {"status": status, "reasons": reasons, "pr_url": pr_url}
+
+    def pending(reason):
+        if (dt.datetime.now(dt.UTC) - started).total_seconds() > CI_TIMEOUT_S:
+            return finish("timeout", "needs_human", ["ci_observation_timeout", reason])
+        return {"status": "pending", "reasons": [reason], "run_id": run_id}
+
+    def bind():
+        nonlocal run_id
+        if run_id is None:  # no ID in the ACK: the stored nonce, read-only, never a new dispatch
+            since = started - dt.timedelta(seconds=60)
+            runs = [r for r in github().list_runs(publisher.WORKFLOW_FILE, since)
+                    if r.get("display_title") == name]  # fmt: skip
+            if len(runs) > 1:
+                return finish("needs_human", "needs_human", ["run_correlation_ambiguous"])
+            if not runs:
+                return pending("run_not_found_by_nonce")
+            run_id = int(runs[0]["id"])
+            journal(run_dir, "correlated", run_id=run_id)
         try:
-            verdict, repair = rrp.read_artifact(data)
-        except ValueError as exc:
-            reasons.append(str(exc))
+            run = api(f"repos/{rrp.REPO}/actions/runs/{int(run_id)}")
+        except subprocess.CalledProcessError:  # 404 until visible, or a failed read
+            return pending("run_not_visible")
+        hard = [r for r in rrp.run_reasons(run, int(run_id))
+                if r not in ("run_not_completed", "run_title_unexpected")]  # fmt: skip
+        if run.get("head_sha") != main_sha:
+            hard.append("run_not_on_pinned_main")
+        if run.get("display_title") != name and not publisher.title_not_rendered(run):
+            hard.append("run_is_not_this_dispatch")
+        if hard:
+            return finish("needs_human", "needs_human", sorted(set(hard)))
+        if run.get("display_title") != name:
+            return pending("run_title_not_rendered")
+        if run.get("status") != "completed":
+            return pending("run_not_completed")
+        reasons = []
+        statuses = api(f"repos/{rrp.REPO}/commits/{cand}/statuses?per_page=100")
+        reasons += er.status_reasons(
+            statuses, run.get("html_url"), {"unit": "success", "gate": "success"}
+        )
+        art, data = er.download(api, int(run_id), incident, nonce)
+        ci_sha = None
+        if art is None:
+            reasons.append(data)
         else:
-            body = cg.unsealed(verdict, "verdict_sha256", "candidate_verdict")
-            ci_sha = verdict.get("verdict_sha256")
-            if body is None or (
-                body["verdict"],
-                body["blocking_reasons"],
-                body["incident_id"],
-                body["base_sha"],
-                body["patch_sha256"],
-            ) != ("ACCEPT", [], incident, main_sha, cg.sha256(git_diff(main_sha, cand))):
-                reasons.append("ci_verdict_not_bound_accept")
-            if body is not None and repair != cg.repair_view(verdict):
-                reasons.append("repair_view_does_not_match_verdict")
-    prs = [
-        p
-        for p in api(f"repos/{rrp.REPO}/pulls?state=open&per_page=100")
-        if (p.get("head") or {}).get("ref") == branch
-    ]
-    pr_url = prs[0].get("html_url") if len(prs) == 1 else None
-    if len(prs) != 1 or rrp.pr_reasons(prs[0], branch, cand):
-        reasons.append("bot_draft_not_bound")
-        pr_url = None
-    reasons = sorted(set(reasons))
-    receipt = {
-        "run_id": run_id,
-        "nonce": nonce,
-        "candidate_sha": cand,
-        "main_sha": main_sha,
-        "ci_verdict_sha256": ci_sha,
-        "reasons": reasons,
-        "at": store.now(),
-    }
-    writeback(
-        conn,
-        done["preflight"]["job_id"],
-        incident,
-        "ci_not_accepted" if reasons else "ci_accepted_draft_open",
-        pr_url=None if reasons else pr_url,
-        ci_receipts=receipt,
-    )
-    status = "not_accepted" if reasons else "accepted_draft_open"
-    journal(run_dir, "ci_synced", status=status, reasons=reasons)
-    return {"status": status, "reasons": reasons, "pr_url": pr_url}
+            try:
+                verdict, repair = rrp.read_artifact(data)
+            except ValueError as exc:
+                reasons.append(str(exc))
+            else:
+                body = cg.unsealed(verdict, "verdict_sha256", "candidate_verdict")
+                ci_sha = verdict.get("verdict_sha256")
+                if body is None or (
+                    body["verdict"],
+                    body["blocking_reasons"],
+                    body["incident_id"],
+                    body["base_sha"],
+                    body["patch_sha256"],
+                ) != ("ACCEPT", [], incident, main_sha, cg.sha256(git_diff(main_sha, cand))):
+                    reasons.append("ci_verdict_not_bound_accept")
+                if body is not None and repair != cg.repair_view(verdict):
+                    reasons.append("repair_view_does_not_match_verdict")
+        prs = [
+            p
+            for p in api(f"repos/{rrp.REPO}/pulls?state=open&per_page=100")
+            if (p.get("head") or {}).get("ref") == branch
+        ]
+        pr_url = prs[0].get("html_url") if len(prs) == 1 else None
+        if len(prs) != 1 or rrp.pr_reasons(prs[0], branch, cand):
+            reasons.append("bot_draft_not_bound")
+            pr_url = None
+        reasons = sorted(set(reasons))
+        if reasons:
+            return finish("not_accepted", "ci_not_accepted", reasons, ci_sha=ci_sha)
+        return finish("accepted_draft_open", "ci_accepted_draft_open", [], pr_url, ci_sha)
+
+    try:
+        return bind()
+    except Exception:  # noqa: BLE001  any failed read stays pending, bounded by the timeout
+        return pending("ci_read_failed")
 
 
 def sync_ci(args) -> int:
@@ -501,7 +540,7 @@ def sync_ci(args) -> int:
     with controller_lock(run_dir.parent):  # never alongside a lane observing the same run
         out = observe(store.connect(Path(args.db)), run_dir)
     print(json.dumps(out))
-    return 1 if out["status"] == "not_accepted" else 0
+    return 1 if out["status"] in ("not_accepted", "needs_human", "timeout") else 0
 
 
 @contextlib.contextmanager
@@ -560,25 +599,10 @@ class Lane:
         return True
 
     def _observe(self, conn, run_dir: Path) -> bool:
-        started = dt.datetime.fromisoformat(phases(run_dir)[-1]["at"])
-        if (dt.datetime.now(dt.UTC) - started).total_seconds() > CI_TIMEOUT_S:
-            first = phases(run_dir)[0]
-            journal(run_dir, "ci_synced", status="timeout", reasons=["ci_observation_timeout"])
-            writeback(
-                conn,
-                first["job_id"],
-                first["incident_id"],
-                "needs_human",
-                coordinator={"state": "needs_human", "reason": "ci_observation_timeout"},
-            )
-            self.hold("trusted CI did not finish in time")
-            return True
-        try:
-            out = observe(conn, run_dir)
-        except (Exception, SystemExit):  # noqa: BLE001  transient read, retried until the bound
-            print(json.dumps({"repair_lane": "ci read failed, will retry"}), flush=True)
-            return False
-        if out["status"] != "pending":
+        out = observe(conn, run_dir)  # read failures are pending inside, bounded by its timeout
+        if out["status"] in ("needs_human", "timeout"):
+            self.hold("trusted CI run not bound in time or not this dispatch, see its journal")
+        elif out["status"] != "pending":
             print(json.dumps({"repair_lane": "ci_synced", "status": out["status"]}), flush=True)
         return False
 

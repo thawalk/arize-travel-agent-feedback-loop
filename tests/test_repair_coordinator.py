@@ -258,17 +258,23 @@ def test_cli_requires_explicit_live_consent(loop, capsys):
     assert loop["calls"] == {"investigate": 0, "grade": []}
 
 
-def ci_api(loop, state="success", verdict_name="ACCEPT", pending=0):
+def ci_api(loop, state="success", verdict_name="ACCEPT", pending=0, runs=()):
     """FAKE GitHub read API for the journaled dispatch: run, statuses, artifact, bot draft.
-    The first `pending` run reads say in_progress. Built at call time from the journal."""
+    Run read n applies `runs[n]` (404 raises like `gh api`, a dict overrides fields), and
+    the first `pending` reads say in_progress. Built at call time from the journal."""
     reads = {"run": 0}
 
     def api(path, raw=False):
+        responses = _responses(loop, state, verdict_name)
         if path.endswith("/actions/runs/7"):
             reads["run"] += 1
-        responses = _responses(loop, state, verdict_name)
-        if reads["run"] <= pending:
-            responses[f"repos/{rrp.REPO}/actions/runs/7"]["status"] = "in_progress"
+            n = reads["run"]
+            step = (
+                runs[n - 1] if n <= len(runs) else {"status": "in_progress"} if n <= pending else {}
+            )
+            if step == 404:
+                raise subprocess.CalledProcessError(1, ["gh", "api"])
+            responses[path].update(step)
         return responses[path]
 
     api.reads = reads
@@ -283,7 +289,7 @@ def _ci_world(loop, state="success", verdict_name="ACCEPT"):
 
 def _responses(loop, state, verdict_name):
     (run_dir,) = run_dirs(loop["out"])
-    pub = rc.phases(run_dir)[-1]["result"]
+    pub = next(p for p in rc.phases(run_dir) if p["phase"] == "published")["result"]
     cand, nonce = pub["candidate_sha"], pub["inputs"]["nonce"]
     derived = subprocess.run(
         ["git", "-C", str(loop["root"]), "diff", "--binary", "--full-index", loop["base"], cand],
@@ -450,13 +456,70 @@ def test_lane_holds_after_a_failure_and_never_polls_github_without_work(loop, mo
     idle.close()
 
 
-def test_ci_observation_timeout_goes_to_a_human_never_green(loop, monkeypatch):
+UNRENDERED = {"display_title": "feedback-loop", "status": "in_progress"}  # live, run 47949680596
+
+
+def dispatches(loop):
+    return [c[0] for c in loop["gh"].calls]
+
+
+def test_late_run_title_after_ack_is_observed_to_ci_writeback_across_restarts(loop, monkeypatch):
+    """The reviewer's case: a 200 ACK whose run reads back before its run-name renders. It is
+    pending correlation of that exact run ID, observed by the lane after a restart and then
+    by the standalone sync-ci, with one push and one dispatch in total."""
+    gh = loop["gh"]
+
+    def dispatch(workflow, ref, inputs):
+        gh.calls.append(("dispatch", ref, inputs))
+        return 200, {"workflow_run_id": 7}
+
+    monkeypatch.setattr(gh, "dispatch", dispatch)
+    monkeypatch.setattr(gh, "get_run", lambda rid: {**gh.list_runs(None, None)[0], **UNRENDERED},
+                        raising=False)  # fmt: skip
+    lane = rc.Lane(loop["db"], loop["out"], publish=True)
+    assert lane.step(loop["conn"]) is True and not lane.held
+    lane.close()  # worker restart
+    (run_dir,) = run_dirs(loop["out"])
+    assert rc.dispatched(run_dir)["status"] == "pending_correlation"
+    assert incident(loop["conn"])["repair_status"] == "ci_dispatched"
+    assert rc.main(loop["argv"]) == 1  # refused_open_dispatch: no new paid step meanwhile
+    api = ci_api(loop, runs=[404, {"display_title": "feedback-loop"}])  # completed, no name yet
+    monkeypatch.setattr(rc, "api", api)
+    monkeypatch.setattr(rc, "CI_POLL_S", 0.0)
+    lane = rc.Lane(loop["db"], loop["out"], publish=True)
+    for _ in range(2):  # 404, then completed without its run-name: pending, nothing written
+        lane.step(loop["conn"])
+    lane.close()
+    assert incident(loop["conn"])["repair_status"] == "ci_dispatched" and not lane.held
+    assert rc.main(["sync-ci", "--db", str(loop["db"]), "--run-dir", str(run_dir)]) == 0
+    assert tuple(incident(loop["conn"])) == (
+        "ci_accepted_draft_open",
+        "https://example.test/pull/9",
+    )
+    assert api.reads["run"] == 3 and dispatches(loop) == ["push", "dispatch"]
+    assert loop["calls"]["investigate"] == 1 and len(loop["calls"]["grade"]) == 1
+
+
+@pytest.mark.parametrize("case", ["wrong_identity", "timeout"])
+def test_unbound_dispatch_goes_to_a_human_never_green(loop, monkeypatch, case):
+    """A 204 ACK with no run listed yet is pending. The lane then correlates by the stored
+    nonce, read-only. A run with that name on another main, or no bound run within the
+    timeout, is needs_human with no PR link."""
+    gh, listed = loop["gh"], []
+    monkeypatch.setattr(gh, "list_runs", lambda w, since: [dict(r) for r in listed])
     assert rc.main(loop["argv"]) == 0
-    monkeypatch.setattr(rc, "api", ci_api(loop, pending=99))
-    monkeypatch.setattr(rc, "CI_TIMEOUT_S", -1.0)
+    (run_dir,) = run_dirs(loop["out"])
+    pub = rc.dispatched(run_dir)
+    assert (pub["status"], pub.get("run_id")) == ("pending_correlation", None)
+    name = publisher.run_name("I-0001", pub["inputs"]["nonce"])
+    listed.append({"id": 7, "display_title": name})
+    if case == "wrong_identity":
+        monkeypatch.setattr(rc, "api", ci_api(loop, runs=[{"head_sha": "0" * 40}]))
+    else:
+        monkeypatch.setattr(rc, "api", ci_api(loop, runs=[404]))
+        monkeypatch.setattr(rc, "CI_TIMEOUT_S", -1.0)
     lane = rc.Lane(loop["db"], loop["out"], publish=True)
     lane.step(loop["conn"])
     lane.close()
-    assert tuple(incident(loop["conn"])) == ("needs_human", None)
-    (run_dir,) = run_dirs(loop["out"])
-    assert rc.phases(run_dir)[-1]["status"] == "timeout" and lane.held
+    assert tuple(incident(loop["conn"])) == ("needs_human", None) and lane.held
+    assert rc.dispatched(run_dir) is None and dispatches(loop) == ["push", "dispatch"]
