@@ -351,7 +351,8 @@ def _occurrence(conn, eid, turn, occ, email, family) -> list:
 
 def monitor_alert(conn, *, key, rule, rule_version, severity, subject, body):
     """One incident and ONE outbox row per open monitor episode `key` (for example
-    `ax_monitor|<monitor id>|<episode>`), in one transaction. None when that episode is
+    `ax_monitor|<monitor_id>`, the episode being the open incident's lifetime), in one
+    transaction. None when that episode is
     already open, so a repeated trigger read sends nothing new. Never queues an
     investigation job: a rate alert has no single cause or turn."""
     from feedback_loop import privacy
@@ -442,14 +443,19 @@ def outbox_accepted(conn, row, smtp_code: int):
 
 
 def outbox_failed(conn, row, error_class: str):
+    """Record a failed send only while this claim still holds the row, so a late failure
+    never turns a row held for AX mute (or re-claimed after its lease) back into a retry.
+    A send already in flight cannot be recalled: an accepted result is always recorded."""
     dead = row["attempts"] >= len(OUTBOX_BACKOFF_S)
     with tx(conn):
-        conn.execute(
+        if not conn.execute(
             "UPDATE outbox SET status=?, last_error_class=?, next_at=?, lease_until=NULL"
-            " WHERE dedupe_key=?",
+            " WHERE dedupe_key=? AND status='sending' AND attempts=?",
             ("dead" if dead else "failed_retryable", error_class,
-             now(0 if dead else OUTBOX_BACKOFF_S[row["attempts"] - 1]), row["dedupe_key"]),
-        )  # fmt: skip
+             now(0 if dead else OUTBOX_BACKOFF_S[row["attempts"] - 1]), row["dedupe_key"],
+             row["attempts"]),
+        ).rowcount:  # fmt: skip
+            return
         conn.execute(
             "UPDATE incidents SET delivery_status=?, updated_at=? WHERE incident_id=?",
             ("delivery_failed" if dead else "retrying", now(), row["incident_id"]),

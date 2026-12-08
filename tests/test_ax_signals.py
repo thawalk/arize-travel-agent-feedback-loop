@@ -198,6 +198,19 @@ def test_monitor_alert_is_one_email_per_open_episode(tmp_path):
     assert store.claim_outbox(conn) is None
 
 
+def test_a_late_send_failure_keeps_an_email_held_for_ax_mute(tmp_path):
+    conn = store.connect(tmp_path / "db.sqlite3")
+    store.monitor_alert(conn, key="ax_monitor|M1", rule="r", rule_version="v",
+                        severity="SEV3", subject="s", body="b")  # fmt: skip
+    row = store.claim_outbox(conn)
+    # The send stalled past its lease and the bridge held the row for AX mute meanwhile.
+    conn.execute("UPDATE outbox SET status='held_muted', lease_until=NULL")
+    store.outbox_failed(conn, row, "smtp:timeout")
+    assert conn.execute("SELECT status FROM outbox").fetchone()[0] == "held_muted"
+    assert conn.execute("SELECT delivery_status FROM incidents").fetchone()[0] == "pending"
+    assert store.claim_outbox(conn) is None
+
+
 NOW = dt.datetime(2026, 12, 8, 6, 0, tzinfo=dt.UTC)
 
 
