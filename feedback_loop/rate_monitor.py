@@ -12,7 +12,9 @@ Scope:
   experiment, ci, synthetic_privacy) is excluded. A live turn with a missing or naive
   timestamp is counted as `untimed` and excluded, never guessed into the window.
 - Each (turn, family) contributes its ONE current result (native_quality.select_current),
-  never its history. A turn is one root node, not one sample per LLM call.
+  never its history, as a customer family fact (worker.family_facts): a grounder route FAIL
+  is a clarification (wrong destination) FAIL, tool_args_mismatch a tool FAIL, and price
+  counts only price/availability rules. A turn is one root node, not one sample per call.
 
 Counting, per family:
 - pass: label PASS with coverage_complete. fail: label FAIL, complete or not
@@ -143,6 +145,10 @@ def read_source(db_path: Path, select_current=None) -> tuple[list[Turn], list[Cu
         except ImportError:
             return "selector_unavailable"
     try:
+        from feedback_loop import worker
+    except ImportError:
+        return "selector_unavailable"
+    try:
         conn = sqlite3.connect(f"{Path(db_path).resolve().as_uri()}?mode=ro", uri=True,
                                timeout=2, isolation_level=None)  # fmt: skip
     except sqlite3.Error:
@@ -172,13 +178,20 @@ def read_source(db_path: Path, select_current=None) -> tuple[list[Turn], list[Cu
             " WHERE t.traffic_class = ? AND (json_extract(e.extraction, '$.kind') ="
             " 'native_quality_bridge' OR e.family IN (?, ?)) LIMIT ?",
             (LIVE, PRICE, SECURITY, MAX_ROWS + 1)).fetchall()  # fmt: skip
+        prices = conn.execute(
+            worker.PRICE_ROWS_SQL + " AND t.traffic_class = ? LIMIT ?",
+            (PRICE, worker.CONTRACT_SHA256, LIVE, MAX_ROWS + 1),
+        ).fetchall()
     except sqlite3.Error:
         return "source_unreadable"
     finally:
         conn.close()
-    if len(turns) > MAX_ROWS or len(evals) > MAX_ROWS:
+    if max(len(turns), len(evals), len(prices)) > MAX_ROWS:
         return "source_too_large"
     picked = select_current([dict(r) for r in evals])
+    # Customer family facts: grounder route, tool-args and withheld-answer FAILs count in
+    # their rate family, and price counts only price/availability rules.
+    picked |= worker.turn_facts(picked, [dict(r) for r in prices])
     return (
         [Turn(r["turn_id"], r["traffic_class"], r["created_at"]) for r in turns],
         [CurrentRow(t, f, c["label"], bool(c["coverage_complete"]))

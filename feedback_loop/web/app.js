@@ -197,6 +197,10 @@ function renderCoverage(c) {
   ];
 }
 
+// Held while the AX monitor is muted: neither sent nor failed, released on unmute.
+const outboxStatus = (v) => (v === "held_muted"
+  ? el("span", { class: "pill held_muted", title: "Not sent while the AX monitor is muted" },
+    "held, AX muted") : pill(v));
 const usd = (v) => `$${v.toFixed(4)}`;
 
 function render() {
@@ -238,7 +242,7 @@ function render() {
     ["Incident", "incident_id"], ["Created", "created_at", ts], ["Started", "started_at", ts],
     ["Finished", "finished_at", ts], ["Next due", "next_at", ts]]));
   put("outbox", tableOf("outbox", state.outbox, [["Key", "dedupe_key"],
-    ["Status", "status", pill], ["Attempts", "attempts"], ["SMTP", "smtp_code"],
+    ["Status", "status", outboxStatus], ["Attempts", "attempts"], ["SMTP", "smtp_code"],
     ["Last error", "last_error_class"], ["Message-ID", "message_id"],
     ["Subject", "subject"], ["Created", "created_at", ts], ["Accepted", "accepted_at", ts]]),
   el("p", { class: "muted" }, "Accepted means the SMTP server returned 250, not that a person "
@@ -252,9 +256,42 @@ function render() {
     ["USD estimate", "usd_estimate", usd, () => na("UNKNOWN")]]),
   el("p", { class: "muted" }, "USD shows UNKNOWN unless every call in the component carries "
     + "an estimate. No verified price table is applied here."));
+  put("ax-bridge", renderBridge(state.ax_bridge));
   renderProgressStatus();
   document.getElementById("chat-form").hidden = !(state.progress && state.progress.available
     && state.progress.label === "integrated");
+}
+
+// AX monitor bridge status. Green only for a connected bridge with every rate monitor
+// unmuted. Muted, missing, stale or unread states say so in words.
+function renderBridge(b) {
+  if (!b) return na("unavailable: this server does not report the AX bridge");
+  const label = { not_configured: "not configured", not_started: "not started",
+    checking: "checking", connected: "connected", error: "error (AX unreachable or unread)",
+    config_error: "config error (monitor missing or not on the fact)", stale: "stale" }[b.state]
+    || "unknown";
+  const cls = b.state === "connected" ? "PASS"
+    : ["error", "config_error"].includes(b.state) ? "FAIL" : "UNKNOWN";
+  const poll = b.poll_interval_s ? `${b.poll_interval_s} s`
+    : b.proposed_poll_s ? `not active (proposed default ${b.proposed_poll_s} s)` : "unknown";
+  return [
+    el("dl", { class: "facts" },
+      el("dt", {}, "Bridge"), el("dd", {}, el("span", { class: `pill ${cls}` }, label)),
+      el("dt", {}, "Alerting"), el("dd", {}, b.alerting === "healthy"
+        ? el("span", { class: "pill PASS" }, "healthy")
+        : el("span", { class: "pill UNKNOWN" }, "not alerting")),
+      el("dt", {}, "Poll interval"), el("dd", {}, poll),
+      el("dt", {}, "Last successful AX check"), el("dd", {}, b.last_success_at
+        ? ts(b.last_success_at) : na("none recorded")),
+      el("dt", {}, "Last attempt"), el("dd", {}, b.last_attempt_at ? ts(b.last_attempt_at) : "—"),
+      el("dt", {}, "Last error"), el("dd", {}, b.last_error_class || "—"),
+      el("dt", {}, "Monitors"), el("dd", {}, b.monitors.length
+        ? b.monitors.map((m) => el("span", {}, `${m.family} `, pill(m.status),
+          m.notifications_enabled === false ? el("span", { class: "na" }, " muted") : "", " "))
+        : "none reported")),
+    b.reasons.length ? el("ul", { class: "findings" }, b.reasons.map((r) => el("li", {}, r)))
+      : null,
+    el("p", { class: "muted" }, b.delay_note)];
 }
 
 function renderProgressStatus(extra) {
@@ -346,6 +383,11 @@ async function showResult(id) {
   if (r.status === "done") {
     conversationId = r.conversation_id;
     reply.replaceChildren(el("strong", {}, "Agent: "), r.reply);
+  } else if (r.error === "generic_error") {
+    // The served fallback: keep the session so a retry counts in the same conversation.
+    conversationId = r.conversation_id;
+    reply.replaceChildren(el("strong", {}, "Agent: "), r.reply, " ",
+      el("span", { class: "na" }, `generic error, HTTP ${r.http_status}`));
   } else {
     reply.replaceChildren(el("span", { class: "na" },
       `No reply: ${r.status}${r.http_status ? ` (HTTP ${r.http_status})` : ""}`));

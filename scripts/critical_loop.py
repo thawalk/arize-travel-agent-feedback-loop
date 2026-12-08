@@ -20,6 +20,9 @@
                                                     runs, read and persist one bounded tick
                  [--cursor F] [--rate-state S [--control]]   fair cursor, then one 24h
                                                     rate check (rate_monitor, own state DB)
+                 [--alert-mode ax --ax-facts-state L]   AX owns the 3 rates: the rate check
+                                                    reports only, then one bounded export
+                                                    of ready family facts (ax_facts)
 
 Opt-in scenario context: a loopback `X-Scenario-Id: G16` header names the case whose frozen
 request and fixture truth grade the turn. The /chat request and reply bodies are unchanged.
@@ -113,14 +116,30 @@ def _client(timeout: float) -> anthropic.Anthropic:
     )
 
 
-def with_progress(traced, db, workbench_source=None):
+def bridge_status(path):
+    """The workbench's read of the AX bridge state, or None when no bridge is configured.
+    The bridge module owns the read model. A missing module is an error, never green."""
+    if path is None:
+        return None
+
+    def read():
+        from feedback_loop import ax_monitor_bridge
+
+        return ax_monitor_bridge.status(path)
+
+    return read
+
+
+def with_progress(traced, db, workbench_source=None, ax_bridge_state=None):
     """`/chat/async` and `/turns/*` in front of the traced app, plus `/ops/` with real
     progress events when a workbench source label is given. One process only."""
     from feedback_loop import progress, workbench
 
     hub = progress.ProgressHub()
-    ops = workbench_source and workbench.make_router(db, source=workbench_source,
-                                                     progress=hub.events)  # fmt: skip
+    bridge = bridge_status(ax_bridge_state)
+    ops = workbench_source and workbench.make_router(
+        db, source=workbench_source, progress=hub.events, bridge=bridge
+    )
     return progress.make_app(traced, hub, ops or None)
 
 
@@ -135,7 +154,7 @@ def serve(args) -> int:
     agent.loop.client = _client(base.AGENT_CALL_TIMEOUT_S)
     app = build_app(store.connect(args.db), provider_label=args.provider,
                     source_sha=agent_source_sha256())  # fmt: skip
-    app = with_progress(app, args.db, args.workbench)
+    app = with_progress(app, args.db, args.workbench, args.ax_bridge_state)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
     return 0
 
@@ -314,7 +333,7 @@ def quality_import(args) -> int:
     return 0
 
 
-def rate_check(db, state_path, control: bool) -> dict:
+def rate_check(db, state_path, control: bool, alert_mode: str = "legacy") -> dict:
     """One rate_monitor tick after the quality tick (its own state DB, schema v2). An
     unavailable source is reported, never zero. Sends only pending alerts of that state."""
     from datetime import UTC, datetime
@@ -326,6 +345,8 @@ def rate_check(db, state_path, control: bool) -> dict:
     report = (rate_monitor.unavailable(source) if isinstance(source, str)
               else rate_monitor.rates(*source, now))  # fmt: skip
     report["control"] = control
+    if alert_mode == "ax":  # one owner per family: AX monitors and the bridge alert
+        return {"report": report, "monitor": {"owner": "ax", "actions": [], "deliveries": []}}
     state = rate_monitor.connect_state(state_path, control=control)
     try:
         monitor = rate_monitor.tick(state, report, control=control, now=now)
@@ -334,9 +355,38 @@ def rate_check(db, state_path, control: bool) -> dict:
     return {"report": report, "monitor": monitor}
 
 
+def export_facts(db, ledger) -> dict:
+    """One bounded ax_facts tick: sanitised persisted root traces over OTLP HTTP first (sent
+    once, read back by trace ID), then ready family facts over the supported HTTP SDK path."""
+    from arize import ArizeClient
+    from arize.otel import Endpoint, HTTPSpanExporter
+
+    from feedback_loop import ax_facts
+
+    base._ca_env()
+    key = repro.keychain("feedback-loop-arize")
+
+    def send(records) -> bool:
+        remote = HTTPSpanExporter(space_id=repro.SPACE_ID, api_key=key, endpoint=Endpoint.ARIZE)
+        try:
+            spans = [s for r in records for s in base.replay_spans(r)]
+            return remote.export(spans).name == "SUCCESS"
+        finally:
+            remote.shutdown()
+
+    def readback(records) -> dict:  # one read per trace per tick, no polling here
+        return base.readback_traces(records, attempts=1, wait_s=0)
+
+    return ax_facts.export_tick(db, ledger, client=ArizeClient(api_key=key),
+                                space_id=repro.SPACE_ID, project_name=repro.PROJECT,
+                                send=send, readback=readback)  # fmt: skip
+
+
 def quality_worker(args) -> int:
     """Once-mode quality worker for stored turns: one actual native readback (both formats)
     per turn, no saved files, no model call, no retry. Missing results stay pending."""
+    if args.alert_mode == "ax" and not (args.config and args.ax_facts_state):
+        raise SystemExit("--alert-mode ax needs --config and --ax-facts-state")
     if args.config:  # discovery: one bounded tick, no turn or run IDs from the operator
         try:
             config = native_quality.load_config(args.config.read_text())
@@ -353,7 +403,10 @@ def quality_worker(args) -> int:
             args.cursor.write_text(json.dumps({"schema": "quality_tick_cursor.v1",
                                                "after": out["cursor"]}))  # fmt: skip
         if args.rate_state:  # then one 24h rate check on the same DB, read-only source
-            out["rate_check"] = rate_check(args.db, args.rate_state, args.control)
+            out["rate_check"] = rate_check(args.db, args.rate_state, args.control,
+                                           args.alert_mode)  # fmt: skip
+        if args.alert_mode == "ax":
+            out["ax_facts"] = export_facts(args.db, args.ax_facts_state)
         print(json.dumps(out, indent=1, ensure_ascii=False))
         return 0
     if not args.turn_id:
@@ -378,6 +431,9 @@ def main(argv=None) -> int:
     sub.choices["serve"].add_argument("--provider", choices=["anthropic"], required=True)
     sub.choices["serve"].add_argument("--port", type=int, default=8765)
     sub.choices["serve"].add_argument("--workbench", choices=["live", "control", "development"])
+    sub.choices["serve"].add_argument(
+        "--ax-bridge-state", type=base.Path, help="AX monitor bridge state, shown in the workbench"
+    )
     sub.choices["worker"].add_argument("--extractor", choices=["opus", "stub"], required=True)
     sub.choices["worker"].add_argument("--seconds", type=float, default=0)
     sub.choices["worker"].add_argument(
@@ -408,6 +464,13 @@ def main(argv=None) -> int:
     w.add_argument("--cursor", type=base.Path, help="tick cursor file (own, technical)")
     w.add_argument("--rate-state", type=base.Path, help="rate monitor state DB: one 24h check")
     w.add_argument("--control", action="store_true", help="rate check in CONTROL mode")
+    w.add_argument(
+        "--alert-mode",
+        choices=["legacy", "ax"],
+        default="legacy",
+        help="ax: AX monitors own the 3 rates, local check reports only",
+    )
+    w.add_argument("--ax-facts-state", type=base.Path, help="ax_facts ledger DB (own)")
     w.add_argument("--run", action="append", default=[], help="FAMILY=native task run ID")
     args = parser.parse_args(argv)
     commands = {"serve": serve, "worker": run_worker, "probe-opus": probe_opus, "regrade": regrade,

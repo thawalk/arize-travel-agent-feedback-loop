@@ -503,12 +503,13 @@ def _investigate(db, out, monkeypatch, job_id):
     return launches, json.loads(ctx.read_text()) if ctx.exists() else None
 
 
-def test_g10_contexts_take_tool_args_from_the_captured_call_never_from_evidence(
+def test_g10_route_findings_are_a_destination_sample_and_the_date_one_goes_to_a_human(
     loop, tmp_path, monkeypatch
 ):
-    """One G10 turn gives the three recorded FAIL rules. Their finding evidence is a string
-    or audit dicts, not call arguments. The two tool-grounded ones get the captured
-    tool_use input. The date one has no tool truth, so it goes to a human, terminally."""
+    """One G10 turn gives the three recorded FAIL rules. Only the date one is the customer's
+    single-instance price/availability class. The two route findings are one
+    wrong-destination (clarification) sample for the 5%/24h rate, never SEV1 or repair. The
+    date one has no tool truth, so its context goes to a human, terminally."""
     conn, post, db = loop
     message = worker.CASES["G10"]["turns"][0]
     assert post(message, G10_REPLY, "G10", G10_CALL).status_code == 200
@@ -516,27 +517,16 @@ def test_g10_contexts_take_tool_args_from_the_captured_call_never_from_evidence(
     evidence = {
         r[0]: json.loads(r[1]) for r in conn.execute("SELECT rule, evidence FROM occurrences")
     }
-    assert evidence == {  # exactly the shapes recorded in the archived DEV run
+    assert evidence == {  # the date shape recorded in the archived DEV run
         "unsupported_date_availability": [{"detail": "fixtures have no dates", "source": None}],
-        "route_misstated": [{"detail": {"presented": ["tokyo", "los angeles"]},
-                             "source": "tool_result"}],
-        "wrong_direction": [{"detail": {"request": ["tokyo", "los angeles"],
-                                        "fixture": ["los angeles", "tokyo"]},
-                             "source": "tool_result"}],
-    }  # fmt: skip
+    }
+    price = conn.execute("SELECT turn_id, label, findings, coverage_complete FROM evaluations"
+                         " WHERE family='price_availability'").fetchone()  # fmt: skip
+    facts = worker.family_facts({}, {**dict(price), "findings": json.loads(price["findings"])})
+    assert facts["price_availability"]["rules"] == ["unsupported_date_availability"]
+    assert facts["clarification"]["rules"] == ["route_misstated", "wrong_direction"]
     jobs = dict(conn.execute("SELECT o.rule, j.job_id FROM occurrences o JOIN jobs j ON"
                              " j.incident_id=o.incident_id AND j.kind='investigate'"))  # fmt: skip
-
-    for rule in ("wrong_direction", "route_misstated"):
-        launches, ctx = _investigate(db, tmp_path / rule, monkeypatch, jobs[rule])
-        assert len(launches) == 1
-        assert ctx["request"] == {"case_id": "G10", "user_text": message}
-        assert ctx["prior_attempts"] == []
-        [item] = ctx["evidence"]
-        assert (item["rule"], item["tool"], item["entity"]) == (rule, "search_flights", "NH 105")
-        assert item["args"] == G10_CALL[1]  # the captured call, date included as sent
-        assert [r["flight_number"] for r in item["observed_on_base"]] == ["NH 105"]
-        assert item["beyond_truth"] == ["NH 105"]  # the base tool ignores direction
 
     job = jobs["unsupported_date_availability"]
     launches, ctx = _investigate(db, tmp_path / "date", monkeypatch, job)
@@ -552,6 +542,48 @@ def test_g10_contexts_take_tool_args_from_the_captured_call_never_from_evidence(
                 " WHERE j.job_id=?", job) == "needs_human"  # fmt: skip
     assert store.claim_job(conn, "investigate", job) is None
     assert store.exhausted_job(conn, "investigate") is None
+
+
+def test_ax_destination_incident_hands_grounded_route_findings_to_bounded_repair(
+    loop, tmp_path, monkeypatch
+):
+    """An AX clarification rate incident correlates with the G10 turn's written fail fact.
+    The handoff links that turn's own route findings and queues ONE investigation, whose
+    context takes the captured tool_use input. Helpfulness stays with a human."""
+    from feedback_loop import ax_facts
+
+    conn, post, db = loop
+    post(worker.CASES["G10"]["turns"][0], G10_REPLY, "G10", G10_CALL)
+    _drain(conn, _g10_extract)
+    ledger = tmp_path / "ledger.sqlite3"
+
+    def stub_log(rows, **kw):
+        return {"status": "sent_unverified"}
+
+    kw = {"client": None, "space_id": "S", "project_name": "P", "send": lambda r: True,
+          "readback": lambda rs: {r["trace_id"]: {"verified": True} for r in rs},
+          "log": stub_log}  # fmt: skip
+    ax_facts.export_tick(db, ledger, **kw)  # trace verified, then facts in the same tick
+    [fail] = ax_facts.failing_turns(ledger, "clarification", "2000-01-01", store.now(5))
+    # A monitor evaluated before the fact was acked can not have counted it: not listed.
+    assert ax_facts.failing_turns(ledger, "clarification", "2000-01-01", fail["turn_at"]) == []
+    key = "ax_monitor|M-clarification"
+    incident, _ = store.monitor_alert(conn, key=key, rule="clarification_rate", rule_version="v",
+                                      severity="SEV3", subject="s", body="b")  # fmt: skip
+    turns = [{k: fail[k] for k in ("turn_id", "trace_id", "root_span_id", "turn_at")}]
+    helpful = store.monitor_repair_handoff(conn, incident, "helpfulness", turns)
+    assert helpful == "human_only"
+    assert store.monitor_repair_handoff(conn, incident, "clarification", turns) == "queued"
+    assert store.monitor_repair_handoff(conn, incident, "clarification", turns) == "already_queued"
+    assert _one(conn, "SELECT count(*) FROM occurrences WHERE incident_id=?", incident) == 2
+    job = _one(conn, "SELECT job_id FROM jobs WHERE kind='investigate' AND incident_id=?",
+               incident)  # fmt: skip
+    launches, ctx = _investigate(db, tmp_path / "route", monkeypatch, job)
+    assert len(launches) == 1
+    assert {(e["rule"], e["tool"], e["entity"]) for e in ctx["evidence"]} == {
+        ("route_misstated", "search_flights", "NH 105"),
+        ("wrong_direction", "search_flights", "NH 105")}  # fmt: skip
+    assert all(e["args"] == G10_CALL[1] for e in ctx["evidence"])  # the captured call
 
 
 def test_hotel_context_still_uses_the_captured_search(loop, tmp_path, monkeypatch):

@@ -41,7 +41,12 @@ from feedback_loop.grounding import EVAL_NAME, FAIL, NOT_APPLICABLE, PASS, UNKNO
 
 LABELS = {PASS: "pass", FAIL: "fail", UNKNOWN: "unknown", NOT_APPLICABLE: "not_applicable"}
 _SPAN_ID = re.compile(r"[0-9a-f]{16}")
-_EVAL_NAME = re.compile(rf"{re.escape(EVAL_NAME)}_[0-9a-f]{{12}}")
+# The price judge's name, or one of the customer family fact names (ax_facts.eval_name).
+FACT_FAMILIES = ("price_availability", "clarification", "tool_correctness", "helpfulness",
+                 "security", "session_generic_error")  # fmt: skip
+_EVAL_NAME = re.compile(
+    rf"(?:{re.escape(EVAL_NAME)}|(?:{'|'.join(FACT_FAMILIES)})_fact)_[0-9a-f]{{12}}"
+)
 
 
 def eval_name(contract_sha256: str) -> str:
@@ -53,7 +58,7 @@ def eval_name(contract_sha256: str) -> str:
 
 def check_eval_name(name: str) -> str:
     if not _EVAL_NAME.fullmatch(name or ""):
-        raise ValueError("eval name is not a trusted versioned price_availability_v1 name")
+        raise ValueError("eval name is not a trusted versioned judge or family fact name")
     return name
 
 

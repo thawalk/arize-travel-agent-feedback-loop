@@ -297,12 +297,102 @@ def snapshot(db_path: Path, source: str) -> dict:
     }
 
 
+# `config_error`: a monitor is missing or not pointed at the canonical fact (not green, and
+# distinct from `error`, AX unreachable).
+BRIDGE_STATES = ("not_configured", "not_started", "checking", "connected", "error", "config_error")
+RATE_MONITORS = ("clarification", "tool_correctness", "helpfulness")
+PROPOSED_POLL_S = 30  # proposed default, shown only while no bridge is configured
+AX_DELAY = ("AX ingestion and native monitor evaluation add their own delay (7-14 minutes was"
+            " measured once, not an SLA), so the poll interval is not the total time to an"
+            " alert.")  # fmt: skip
+_ERROR_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_:]{0,60}")
+
+
+def _utc(value):
+    try:
+        t = dt.datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return t.astimezone(dt.UTC) if t.tzinfo else None
+
+
+def bridge_view(read: Callable[[], dict] | None, now: dt.datetime) -> dict:
+    """The AX bridge panel from the bridge's own `ax_bridge_status.v1` read model. Honest by
+    construction: `connected` needs a recorded successful query, an old success is `stale`,
+    a muted or missing rate monitor is not healthy alerting, and anything unreadable is an
+    error. Only closed fields are passed through."""
+    view = {"state": "not_configured", "poll_interval_s": None, "proposed_poll_s": None,
+            "last_success_at": None, "last_attempt_at": None, "last_error_class": None,
+            "monitors": [], "alerting": "not_alerting", "reasons": [],
+            "delay_note": AX_DELAY}  # fmt: skip
+    if read is None:
+        view |= {"proposed_poll_s": PROPOSED_POLL_S,
+                 "reasons": ["No AX bridge is configured for this process."]}  # fmt: skip
+        return view
+    try:
+        raw = read()
+    except ImportError:
+        return view | {"state": "error", "reasons": ["The AX bridge module is not installed."]}
+    except Exception:  # noqa: BLE001  constant text, never the exception class or message
+        return view | {"state": "error", "reasons": ["The AX bridge state could not be read."]}
+    ok = (isinstance(raw, dict) and raw.get("schema") == "ax_bridge_status.v1"
+          and raw.get("state") in BRIDGE_STATES)  # fmt: skip
+    if not ok:
+        return view | {"state": "error", "reasons": ["The AX bridge state has an unknown shape."]}
+    poll = raw.get("poll_interval_s")
+    poll = (
+        poll if isinstance(poll, int | float) and not isinstance(poll, bool) and poll > 0 else None
+    )
+    success, attempt = _utc(raw.get("last_success_at")), _utc(raw.get("last_attempt_at"))
+    err = raw.get("last_error_class")
+    view |= {"state": raw["state"], "poll_interval_s": poll,
+             "last_success_at": success and success.isoformat(timespec="seconds"),
+             "last_attempt_at": attempt and attempt.isoformat(timespec="seconds"),
+             "last_error_class": err if isinstance(err, str) and _ERROR_CLASS.fullmatch(err)
+             else None}  # fmt: skip
+    reasons = []
+    if view["state"] == "connected" and success is None:
+        view["state"] = "checking"
+        reasons.append("No successful AX query is recorded yet.")
+    if (
+        view["state"] in ("connected", "checking")
+        and success
+        and poll
+        and (now - success).total_seconds() > 3 * poll
+    ):
+        view["state"] = "stale"
+        reasons.append("The last successful AX query is older than three poll intervals.")
+    monitors = []
+    for m in raw.get("monitors") if isinstance(raw.get("monitors"), list) else []:
+        if isinstance(m, dict) and isinstance(m.get("family"), str):
+            monitors.append({
+                "family": m["family"] if m["family"] in (*PLANNED_FAMILIES, "session_generic_error")
+                else "other",
+                "notifications_enabled": m.get("notifications_enabled")
+                if isinstance(m.get("notifications_enabled"), bool) else None,
+                "status": m.get("status") if m.get("status") in (
+                    "triggered", "cleared", "noData") else "unknown"})  # fmt: skip
+    view["monitors"] = monitors
+    for family in RATE_MONITORS:
+        mine = [m for m in monitors if m["family"] == family]
+        if not mine:
+            reasons.append(f"No AX monitor is configured for {family}.")
+        elif not any(m["notifications_enabled"] is True for m in mine):
+            reasons.append(f"The {family} AX monitor is muted: AX will not notify for it.")
+    if view["state"] != "connected":
+        reasons.append(f"The bridge is {view['state'].replace('_', ' ')}, not connected.")
+    view["reasons"] = reasons
+    view["alerting"] = "healthy" if not reasons else "not_alerting"
+    return view
+
+
 def make_router(
     db_path: Path,
     *,
     source: Literal["live", "control", "development"],
     progress: ProgressAdapter | None = None,
     progress_label: Literal["integrated", "fixture"] = "integrated",
+    bridge: Callable[[], dict] | None = None,
 ) -> APIRouter:
     """`progress(turn_id)` yields dicts with `event` (one of PROGRESS_EVENTS), `at` and
     optionally `tool`, emitted by real wrapper hooks. A fixture adapter must say so."""
@@ -341,6 +431,7 @@ def make_router(
                 status_code=503, headers=headers)  # fmt: skip
         body["progress"] = {"available": progress is not None,
                             "label": progress_label if progress else None}  # fmt: skip
+        body["ax_bridge"] = bridge_view(bridge, dt.datetime.now(dt.UTC))
         return JSONResponse(body, headers=headers)
 
     @router.get("/progress/{turn_id}")

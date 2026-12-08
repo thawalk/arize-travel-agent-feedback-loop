@@ -29,8 +29,12 @@ MAX_ATTEMPTS = {"critical_eval": 2, "investigate": 1}  # D1. One paid repair per
 # promoted and no later write may downgrade it. Security is always human only. Its open
 # auto-investigate work turns terminal `blocked_human_only` in the same transaction, and
 # claim, expired-lease reclaim and the controller's context boundary re-check it.
-AUTO_INVESTIGATE_FAMILIES = frozenset({"price_availability"})
-HUMAN_ONLY_REPAIR = frozenset({"needs_human_security"})
+# Rate families reach repair only through the AX bridge's explicit handoff
+# (monitor_repair_handoff), with the grader's own occurrences tool-grounded on an oracle
+# tool. Helpfulness, security, uncategorized and native-only failures never do.
+AUTO_INVESTIGATE_FAMILIES = frozenset({"price_availability", "clarification", "tool_correctness"})
+# An uncategorized grader FAIL (a rule with no customer family) is human only as well.
+HUMAN_ONLY_REPAIR = frozenset({"needs_human_security", "needs_human_uncategorized"})
 _HUMAN = ",".join(f"'{s}'" for s in sorted(HUMAN_ONLY_REPAIR))  # constant, not caller text
 
 
@@ -343,6 +347,71 @@ def _occurrence(conn, eid, turn, occ, email, family) -> list:
          f"<{incident_id}.r{revision}@feedback-loop.example.test>", subject, body, now(), now()),
     )  # fmt: skip
     return [(incident_id, revision)]
+
+
+def monitor_alert(conn, *, key, rule, rule_version, severity, subject, body):
+    """One incident and ONE outbox row per open monitor episode `key` (for example
+    `ax_monitor|<monitor id>|<episode>`), in one transaction. None when that episode is
+    already open, so a repeated trigger read sends nothing new. Never queues an
+    investigation job: a rate alert has no single cause or turn."""
+    from feedback_loop import privacy
+
+    clean = privacy.sanitise_payload({"subject": subject, "body": body})
+    fp = hashlib.sha256(key.encode()).hexdigest()
+    with tx(conn):
+        if conn.execute("SELECT 1 FROM incidents WHERE fingerprint=? AND status='open'",
+                        (fp,)).fetchone():  # fmt: skip
+            return None
+        n = conn.execute("INSERT INTO incident_seq DEFAULT VALUES").lastrowid
+        incident_id = f"I-{n:04d}"
+        conn.execute(
+            "INSERT INTO incidents VALUES (?,?,?,?,?,'open',1,1,'rate_alert_no_repair',"
+            "'pending',NULL,?,?)",
+            (incident_id, fp, rule, rule_version, severity, now(), now()),
+        )
+        conn.execute(
+            "INSERT INTO outbox (dedupe_key, incident_id, revision, message_id, subject, body,"
+            " status, next_at, created_at) VALUES (?,?,1,?,?,?,'pending',?,?)",
+            (f"{incident_id}:r1", incident_id, f"<{incident_id}.r1@feedback-loop.example.test>",
+             clean["subject"], clean["body"], now(), now()),
+        )  # fmt: skip
+    return incident_id, 1
+
+
+def monitor_repair_handoff(conn, incident_id: str, family: str, turns: list[dict]) -> str:
+    """The AX bridge's optional new-incident repair handoff (see ax_facts.repair_handoff)."""
+    from feedback_loop import ax_facts
+
+    return ax_facts.repair_handoff(conn, incident_id, family, turns)
+
+
+def link_occurrences(conn, incident_id: str, turn, occurrences: list[dict]) -> int:
+    """Inside a transaction: attach a failing turn's own grader occurrences to an existing
+    incident (an AX rate episode). No revision, no email. Same occurrence key as
+    `_occurrence`, so a replayed handoff adds nothing. Returns rows added."""
+    eid = event_id(turn["turn_id"])
+    revision = conn.execute("SELECT revision FROM incidents WHERE incident_id=?",
+                            (incident_id,)).fetchone()[0]  # fmt: skip
+    added = 0
+    for occ in occurrences:
+        parts = (eid, occ["cause_key"], occ["tool"], occ["entity"] or "", occ["field"], occ["rule"])
+        key = hashlib.sha256("|".join(parts).encode()).hexdigest()
+        added += conn.execute(
+            "INSERT OR IGNORE INTO occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, eid, incident_id, occ["cause_key"], turn["turn_id"], turn["trace_id"],
+             revision, occ["rule"], occ["tool"], occ["entity"], occ["field"],
+             json.dumps(occ["evidence"], ensure_ascii=False), now()),
+        ).rowcount  # fmt: skip
+    return added
+
+
+def monitor_recovered(conn, key) -> bool:
+    """Close the open incident of monitor episode `key`, so a later trigger is a new one."""
+    fp = hashlib.sha256(key.encode()).hexdigest()
+    with tx(conn):
+        cur = conn.execute("UPDATE incidents SET status='recovered', updated_at=? WHERE"
+                           " fingerprint=? AND status='open'", (now(), fp))  # fmt: skip
+    return cur.rowcount == 1
 
 
 OUTBOX_BACKOFF_S = (10, 30, 60, 300, 900, 3600)  # D1: 6 attempts, then dead

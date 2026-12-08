@@ -16,7 +16,8 @@ No arguments, results, message text, headers or keys.
   privacy capture and the durable turn still happen before the reply is released. Returns
   202 with the `turn_id` the durable record will carry.
 - `GET /turns/{turn_id}/events`: server-sent events, replayed from the start.
-- `GET /turns/{turn_id}`: `running`, `failed` with the HTTP status, or the `/chat` reply.
+- `GET /turns/{turn_id}`: `running`, `failed` with the HTTP status (plus the generic
+  fallback reply and conversation_id when the served app produced one), or the reply.
 Every other request goes to `traced` unchanged, including the blocking `/chat`.
 """
 
@@ -88,12 +89,13 @@ class ProgressHub:
         ok = http_status == 200
         self.emit(turn_id, "reply_ready" if ok else "failed")
         reply = None
-        if ok:
-            try:
-                parsed = json.loads(body)
+        try:
+            parsed = json.loads(body)
+            if ok or parsed.get("error") == "generic_error":  # the served fallback reply
                 reply = {k: parsed[k] for k in ("reply", "conversation_id")}
-            except (ValueError, KeyError, TypeError):
-                reply = None
+                reply |= {} if ok else {"error": "generic_error"}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            reply = None
         with self.lock:
             e = self.turns.get(turn_id)
             if e is not None:
@@ -106,8 +108,8 @@ class ProgressHub:
                 return None
             if not e.done_at:
                 return {"status": "running"}
-            if e.reply is None:
-                return {"status": "failed", "http_status": e.http_status}
+            if e.reply is None or e.http_status != 200:
+                return {"status": "failed", "http_status": e.http_status, **(e.reply or {})}
             return {"status": "done", **e.reply}
 
     async def events(self, turn_id: str):
