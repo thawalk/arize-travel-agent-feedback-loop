@@ -353,9 +353,11 @@ def _responses(loop, state, verdict_name):
         inventory={"cases": {"G16": {"split": "dev"}}},
     )
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
-        z.writestr(f"{v['verdict_sha256']}.json", json.dumps(v))
-        z.writestr(f"{v['verdict_sha256']}.repair.json", json.dumps(cg.repair_view(v)))
+    with zipfile.ZipFile(buf, "w") as z:  # fixed member times: the bytes, so the digest of
+        # the artifact list and the zip served next, must match across a clock tick
+        for name, body in ((f"{v['verdict_sha256']}.json", v),
+                           (f"{v['verdict_sha256']}.repair.json", cg.repair_view(v))):  # fmt: skip
+            z.writestr(zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0)), json.dumps(body))
     data = buf.getvalue()
     url = "https://example.test/runs/7"
     repo_ = {"full_name": rrp.REPO}
