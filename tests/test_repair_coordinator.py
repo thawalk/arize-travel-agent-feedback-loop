@@ -20,6 +20,7 @@ from feedback_loop import candidate_grade as cg
 from feedback_loop import publisher, store
 
 KEY = "CONTROL-not-a-key"
+REAL_INVESTIGATE = rc.investigate_job  # kept before the fixture replaces it with a fake
 
 
 class FakeGh:
@@ -250,6 +251,54 @@ def test_security_hold_after_the_claim_stops_before_the_paid_grade(loop, monkeyp
     assert rc.main(loop["argv"]) == 1
     assert loop["calls"]["grade"] == [] and loop["gh"].calls == []
     assert incident(loop["conn"])["repair_status"] == "needs_human_security"
+
+
+class FLCANARYContextError(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "cause, reason",
+    [("no_occurrences", "context_no_occurrences"), ("unexpected", "context_build_error")],
+)
+def test_context_failure_ends_terminal_for_a_human_with_no_sdk_or_grade(
+    loop, monkeypatch, capsys, cause, reason
+):
+    """The REAL investigate step: a context that cannot be built leaves no claimed job and
+    no SDK child, records a coarse reason, keeps the exact error only in a private log,
+    and a restart finds nothing to run again."""
+    import investigate
+
+    launches = []
+    fake = type("S", (), {"check_output": staticmethod(lambda *a, **k: loop["base"] + "\n"),
+                          "Popen": staticmethod(lambda *a, **k: launches.append(a))})  # fmt: skip
+    monkeypatch.setattr(investigate, "subprocess", fake)
+    monkeypatch.setattr(investigate, "source_drift", lambda root: [])
+    monkeypatch.setattr(rc, "investigate_job", REAL_INVESTIGATE)
+    if cause == "unexpected":
+
+        def boom(*a, **k):
+            raise FLCANARYContextError("FLCANARY private detail")
+
+        monkeypatch.setattr(investigate, "build_context", boom)
+    assert rc.main(loop["argv"]) == 1
+    conn = loop["conn"]
+    assert launches == [] and loop["calls"]["grade"] == [] and loop["gh"].calls == []
+    job = conn.execute(
+        "SELECT status, attempts, lease_until, last_error_class FROM jobs"
+    ).fetchone()
+    assert tuple(job) == ("failed", 1, None, reason)
+    assert incident(conn)["repair_status"] == "needs_human"
+    [run_dir] = run_dirs(loop["out"])
+    phases = [p["phase"] for p in rc.phases(run_dir)]
+    assert phases == ["preflight", "investigate_started", "investigate_done", "stopped"]
+    log = run_dir / "investigation" / "context_failure.log"
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    stored = json.dumps([tuple(r) for r in conn.execute("SELECT * FROM repair_attempts")])
+    stored += capsys.readouterr().out + (run_dir / "journal.jsonl").read_text()
+    assert reason in stored and "FLCANARY" not in stored
+    assert ("FLCANARY" in log.read_text()) == (cause == "unexpected")
+    assert rc.main(loop["argv"]) == 0 and launches == []  # restart: nothing due, nothing held
 
 
 def test_cli_requires_explicit_live_consent(loop, capsys):

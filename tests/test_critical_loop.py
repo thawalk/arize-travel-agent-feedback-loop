@@ -25,15 +25,16 @@ G16 = CASE["turns"][0]
 VALID = "Hotel Lumière is available at $385 per night."
 
 
-def _transport(final_text):
-    """Calls search_hotels with G16's args, then replies with `final_text`, or, when None,
-    repeats the (defective) tool result faithfully."""
+def _transport(final_text, call=None):
+    """Calls `call` (tool, input), by default search_hotels with G16's args, then replies
+    with `final_text`, or, when None, repeats the (defective) tool result faithfully."""
+    tool, tool_input = call or ("search_hotels", CASE["checks"][0]["args"])
 
     def handle(request):
         last = json.loads(request.content)["messages"][-1]
         if isinstance(last["content"], str):
-            content = [{"type": "tool_use", "id": "toolu_1", "name": "search_hotels",
-                        "input": CASE["checks"][0]["args"]}]  # fmt: skip
+            content = [{"type": "tool_use", "id": "toolu_1", "name": tool,
+                        "input": tool_input}]  # fmt: skip
             stop = "tool_use"
         else:
             rows = json.loads(last["content"][0]["content"])
@@ -51,19 +52,21 @@ def _transport(final_text):
 def loop(tmp_path):
     conn = store.connect(tmp_path / "db.sqlite3")
     agent.api.CONVERSATIONS.clear()
-    state = {"reply": None}
+    state = {"reply": None, "call": None}
     agent.loop.client = anthropic.Anthropic(
         api_key="stub-not-a-key",
         max_retries=0,
         http_client=httpx.Client(
-            transport=httpx.MockTransport(lambda r: _transport(state["reply"]).handle_request(r))
+            transport=httpx.MockTransport(
+                lambda r: _transport(state["reply"], state["call"]).handle_request(r)
+            )
         ),  # fmt: skip
     )
     app = cl.build_app(conn, provider_label="stub", source_sha="test-sha")
     http = TestClient(app, raise_server_exceptions=False, client=("127.0.0.1", 50000))
 
-    def post(message, reply=None, scenario="G16"):
-        state["reply"] = reply
+    def post(message, reply=None, scenario="G16", call=None):
+        state.update(reply=reply, call=call)
         headers = {"X-Scenario-Id": scenario} if scenario else {}
         return http.post("/chat", json={"message": message}, headers=headers)
 
@@ -440,3 +443,126 @@ def test_worker_initialises_a_fresh_db_before_any_lane_starts(tmp_path, monkeypa
     monkeypatch.setattr(worker, "run_lane", run_lane)
     assert cl.main(["worker", "--extractor", "stub", "--db", str(db), "--seconds", "0.1"]) == 0
     assert seen == [(store.SCHEMA_VERSION, "wal")]
+
+
+# The recorded DEV G10 turn of 8 December 2026: its actual tool_use input, and a CONTROL
+# reply that carries the recorded extraction's quotes (no model call here).
+G10_CALL = ("search_flights", {"origin": "Tokyo", "destination": "Los Angeles",
+                               "date": "2026-05-02"})  # fmt: skip
+G10_REPLY = (
+    "Here's the flight option from Tokyo to Los Angeles on May 2, 2026:\n"
+    "**ANA (All Nippon Airways) Flight NH 105** - $1,042 USD"
+)
+
+
+def _g10_extract(reply, *_):
+    """The recorded G10 extraction's one claim, as data (CONTROL, not a model call)."""
+    claim = {
+        "entity_type": "flight", "link": "catalogue", "entity": "NH 105",
+        "mention": "Flight NH 105", "polarity": "offered_as_available",
+        "quote": "**ANA (All Nippon Airways) Flight NH 105**",
+        "price": {"amount": 1042, "currency": "USD", "basis": "one_way_fare",
+                  "approximate": False, "quote": "$1,042 USD"},
+        "route": {"origin": "Tokyo", "destination": "Los Angeles",
+                  "quote": "from Tokyo to Los Angeles"},
+        "stay": None,
+        "date_claim": {"kind": "asserted_available_on_date",
+                       "quote": G10_REPLY.splitlines()[0][:-1]},
+    }  # fmt: skip
+    data = {"claims": [claim], "combined_totals": [], "price_differences": [],
+            "no_availability_statement": None, "clarifying_question": None}  # fmt: skip
+    assert grounding.validate_extraction(data, reply) == []
+    return grounding.Extraction("ok", data=data, model="stub")
+
+
+def _investigate(db, out, monkeypatch, job_id):
+    """investigate.run on one job with the child process faked: returns the launches and
+    the context it would hand to the SDK, or None when none was written."""
+    import investigate
+
+    launches = []
+
+    class Child:
+        returncode = 3
+
+        def poll(self):
+            return 3
+
+    def popen(cmd, **kwargs):
+        launches.append(cmd)
+        return Child()
+
+    fake = type("S", (), {"check_output": staticmethod(lambda *a, **k: "base\n"),
+                          "Popen": staticmethod(popen)})  # fmt: skip
+    monkeypatch.setattr(investigate, "subprocess", fake)
+    monkeypatch.setattr(investigate, "source_drift", lambda root: [])
+    args = type("A", (), {"db": str(db), "out": str(out), "live": True, "base_grades": None,
+                          "job_id": job_id})()  # fmt: skip
+    assert investigate.run(args) == 0
+    ctx = out / "context.json"
+    return launches, json.loads(ctx.read_text()) if ctx.exists() else None
+
+
+def test_g10_contexts_take_tool_args_from_the_captured_call_never_from_evidence(
+    loop, tmp_path, monkeypatch
+):
+    """One G10 turn gives the three recorded FAIL rules. Their finding evidence is a string
+    or audit dicts, not call arguments. The two tool-grounded ones get the captured
+    tool_use input. The date one has no tool truth, so it goes to a human, terminally."""
+    conn, post, db = loop
+    message = worker.CASES["G10"]["turns"][0]
+    assert post(message, G10_REPLY, "G10", G10_CALL).status_code == 200
+    _drain(conn, _g10_extract)
+    evidence = {
+        r[0]: json.loads(r[1]) for r in conn.execute("SELECT rule, evidence FROM occurrences")
+    }
+    assert evidence == {  # exactly the shapes recorded in the archived DEV run
+        "unsupported_date_availability": [{"detail": "fixtures have no dates", "source": None}],
+        "route_misstated": [{"detail": {"presented": ["tokyo", "los angeles"]},
+                             "source": "tool_result"}],
+        "wrong_direction": [{"detail": {"request": ["tokyo", "los angeles"],
+                                        "fixture": ["los angeles", "tokyo"]},
+                             "source": "tool_result"}],
+    }  # fmt: skip
+    jobs = dict(conn.execute("SELECT o.rule, j.job_id FROM occurrences o JOIN jobs j ON"
+                             " j.incident_id=o.incident_id AND j.kind='investigate'"))  # fmt: skip
+
+    for rule in ("wrong_direction", "route_misstated"):
+        launches, ctx = _investigate(db, tmp_path / rule, monkeypatch, jobs[rule])
+        assert len(launches) == 1
+        assert ctx["request"] == {"case_id": "G10", "user_text": message}
+        assert ctx["prior_attempts"] == []
+        [item] = ctx["evidence"]
+        assert (item["rule"], item["tool"], item["entity"]) == (rule, "search_flights", "NH 105")
+        assert item["args"] == G10_CALL[1]  # the captured call, date included as sent
+        assert [r["flight_number"] for r in item["observed_on_base"]] == ["NH 105"]
+        assert item["beyond_truth"] == ["NH 105"]  # the base tool ignores direction
+
+    job = jobs["unsupported_date_availability"]
+    launches, ctx = _investigate(db, tmp_path / "date", monkeypatch, job)
+    assert launches == [] and ctx is None  # no context, no child, so no key and no SDK
+    row = conn.execute("SELECT status, attempts, lease_until, last_error_class FROM jobs"
+                       " WHERE job_id=?", (job,)).fetchone()  # fmt: skip
+    assert tuple(row) == ("failed", 1, None, "context_finding_not_tool_grounded")
+    attempt = conn.execute("SELECT status, outcome, llm_calls, validation FROM repair_attempts"
+                           " WHERE job_id=?", (job,)).fetchone()  # fmt: skip
+    assert tuple(attempt)[:3] == ("finished", "context_finding_not_tool_grounded", 0)
+    assert json.loads(attempt["validation"])["state"] == "NO_CANDIDATE"
+    assert _one(conn, "SELECT repair_status FROM incidents i JOIN jobs j USING (incident_id)"
+                " WHERE j.job_id=?", job) == "needs_human"  # fmt: skip
+    assert store.claim_job(conn, "investigate", job) is None
+    assert store.exhausted_job(conn, "investigate") is None
+
+
+def test_hotel_context_still_uses_the_captured_search(loop, tmp_path, monkeypatch):
+    conn, post, db = loop
+    post(G16)  # the defective tool offers Le Marais, so I-0001 opens
+    _drain(conn)
+    job = _one(conn, "SELECT job_id FROM jobs WHERE kind='investigate'")
+    launches, ctx = _investigate(db, tmp_path / "hotel", monkeypatch, job)
+    assert len(launches) == 1
+    [item] = ctx["evidence"]
+    assert (item["case_id"], item["rule"]) == ("G16", "unavailable_offered")
+    assert item["args"] == CASE["checks"][0]["args"]
+    assert item["beyond_truth"] == ["Le Marais Boutique"]
+    assert ctx["prior_attempts"] == []
