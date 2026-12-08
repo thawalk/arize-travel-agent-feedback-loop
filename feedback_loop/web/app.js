@@ -110,11 +110,14 @@ function repairAttempts(list) {
 }
 
 // Only runs the repair lane recorded, with its latest receipt as stored. No receipt is never
-// shown as a pass, and the receipt is plain text, not a green pill.
+// shown as a pass, and the receipt is plain text, not a green pill. The local note needs a
+// recorded verdict (only the investigate step's local gates write one).
 function ciRuns(list) {
   const runs = (list || []).filter((a) => a.ci_run_id);
   if (!runs.length) {
-    return na("unavailable: no GitHub workflow run recorded. The CI verdict above was run locally");
+    const local = (list || []).some((a) => a.ci_verdict_sha256);
+    return na("unavailable: no GitHub workflow run recorded"
+      + (local ? ". The CI verdict above was run locally" : ""));
   }
   return runs.map((a) => el("div", {}, `run ${a.ci_run_id}: `,
     !Array.isArray(a.ci_receipt_reasons) ? "no CI receipt recorded yet"
