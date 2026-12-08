@@ -31,8 +31,10 @@ matching run is required, otherwise the dispatch is not marked accepted. A retur
 ID that reads back 404 (created but not yet visible) uses the same read-only nonce
 correlation and must match that ID. The dispatch is never sent twice.
 
-The credential is an explicit argument. This module never reads the Keychain, `gh`
-OAuth, the environment or any file for a token.
+RestGitHub takes the credential as an explicit argument. GhLoginGitHub uses the operator's
+existing `gh` and `git` login instead, by running those tools, and never reads, extracts or
+holds a token value. This module never reads the Keychain, the environment or any file for
+a token.
 """
 
 import base64
@@ -406,3 +408,71 @@ class RestGitHub:
                     "can_approve_pull_request_reviews"
                 )
         return out
+
+
+class GhLoginGitHub(RestGitHub):
+    """The same protocol over the operator's existing `gh api` and `git push` login. No token
+    value is read or held here. Pushes are allowlisted to the one incident's repair branch on
+    this exact origin, as a normal push (fast-forward or new branch, never forced)."""
+
+    def __init__(self, owner: str, repo: str, incident_id: str | None, *, root: Path = cg.ROOT):
+        for v in (owner, repo):
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", v):
+                raise ValueError("owner and repo must be plain GitHub names")
+        self.path, self.root = f"repos/{owner}/{repo}", root
+        self.remote = f"https://github.com/{owner}/{repo}.git"
+        self.allowed = branch_for(incident_id) if incident_id else None  # None: no push
+
+    def _call(self, method: str, path: str, body: dict | None = None):
+        cmd = [
+            "gh",
+            "api",
+            "-i",
+            "--method",
+            method,
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            f"X-GitHub-Api-Version: {API_VERSION}",
+            self.path + path,
+        ]
+        if body is not None:
+            cmd += ["--input", "-"]
+        done = subprocess.run(
+            cmd,
+            input=None if body is None else json.dumps(body),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        head, _, raw = done.stdout.replace("\r\n", "\n").partition("\n\n")
+        status = re.match(r"HTTP/\S+ (\d{3})", head)
+        if not status:
+            raise RuntimeError(f"gh api {method} gave no HTTP status (exit {done.returncode})")
+        code = int(status.group(1))
+        return code, json.loads(raw) if raw.strip() and code < 400 else None
+
+    def push_branch(self, branch: str, sha: str) -> None:
+        origin = subprocess.run(
+            ["git", "-C", str(self.root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        if branch != self.allowed or origin != self.remote or not _SHA1.fullmatch(sha):
+            raise RuntimeError("push target not allowlisted")
+        done = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.root),
+                "push",
+                "--no-verify",
+                "origin",
+                f"{sha}:refs/heads/{branch}",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if done.returncode != 0:
+            raise RuntimeError(f"push failed with exit {done.returncode}")
