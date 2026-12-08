@@ -45,3 +45,12 @@ def _loopback_for_mailpit(request):
     _allow_loopback = request.node.get_closest_marker("mailpit") is not None
     yield
     _allow_loopback = False
+
+
+@pytest.fixture(autouse=True)
+def _restore_agent_loop(monkeypatch):
+    import agent.loop
+
+    # tracing.instrument() wraps these in place for the process lifetime, undo it per test.
+    monkeypatch.setattr(agent.loop, "client", agent.loop.client)
+    monkeypatch.setattr(agent.loop, "execute_tool", agent.loop.execute_tool)

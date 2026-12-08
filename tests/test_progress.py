@@ -85,3 +85,10 @@ def test_failing_progress_hook_logs_a_constant_not_the_exception_class(caplog):
         tracing._notify(turn, "received")
     assert [r.getMessage() for r in caplog.records] == ["progress hook failed"]
     assert "FLCANARY" not in caplog.text
+
+
+def test_instrument_wrappers_do_not_outlive_the_test():
+    """Runs after the _app tests above: tracing.instrument must not leak into later tests."""
+    import agent.tools
+
+    assert agent.loop.execute_tool is agent.tools.execute_tool
