@@ -6,6 +6,8 @@
                                                     /chat/async with in-memory progress
                                                     events, and /ops/ when a label is given
   worker      --extractor opus|stub [--seconds N]  evaluation lane and SMTP lane
+              [--repair-lane [--repair-publish]]   plus, only with consent, the host repair
+              [--repair-out DIR]                    lane (scripts/repair_coordinator.py)
   probe-opus                                        ONE bounded Opus extractor control call
   export      --turn-id T                           persisted spans -> AX HTTP -> by-ID readback
   status                                            IDs, labels and states, no content
@@ -139,9 +141,12 @@ def serve(args) -> int:
 
 
 def run_worker(args) -> int:
+    if args.repair_publish and not args.repair_lane:
+        raise SystemExit("--repair-publish needs --repair-lane")
     contract = worker.CONTRACT_SHA256
     extract = base.stub_extract if args.extractor == "stub" else base._extractor("opus")
     email = worker.email_builder(contract, repro.PROJECT_ID)
+    store.connect(args.db).close()  # schema and WAL once, before lanes race on a fresh DB
     stop = threading.Event()
     lanes = [
         worker.run_lane(
@@ -151,13 +156,24 @@ def run_worker(args) -> int:
         ),
         worker.run_lane(lambda: store.connect(args.db), worker.deliver_step, stop),
     ]
-    print(f"worker up: extractor={args.extractor} contract={contract[:12]}", flush=True)
+    repair = None
+    if args.repair_lane:  # imported only with consent: this lane can spend and publish
+        import repair_coordinator
+
+        repair = repair_coordinator.Lane(args.db, args.repair_out, publish=args.repair_publish)
+        lanes.append(worker.run_lane(lambda: store.connect(args.db), repair.step, stop,
+                                     idle_s=repair_coordinator.LANE_IDLE_S))  # fmt: skip
+    mode = "off" if repair is None else "publish" if args.repair_publish else "grade_only"
+    print(f"worker up: extractor={args.extractor} contract={contract[:12]} repair_lane={mode}",
+          flush=True)  # fmt: skip
     try:
         time.sleep(args.seconds) if args.seconds else stop.wait()
     finally:
         stop.set()
         for lane in lanes:
             lane.join(timeout=5)
+        if repair is not None and not lanes[-1].is_alive():  # never while a step still runs
+            repair.close()
     return 0
 
 
@@ -364,6 +380,18 @@ def main(argv=None) -> int:
     sub.choices["serve"].add_argument("--workbench", choices=["live", "control", "development"])
     sub.choices["worker"].add_argument("--extractor", choices=["opus", "stub"], required=True)
     sub.choices["worker"].add_argument("--seconds", type=float, default=0)
+    sub.choices["worker"].add_argument(
+        "--repair-lane",
+        action="store_true",
+        help="consent: per due investigate job, one paid repair attempt and one paid host grade",
+    )
+    sub.choices["worker"].add_argument(
+        "--repair-publish",
+        action="store_true",
+        help="consent: push an ACCEPTed candidate and dispatch trusted CI once, then observe it",
+    )
+    sub.choices["worker"].add_argument("--repair-out", type=base.Path,
+                                       default=store.ROOT / "var" / "repair-runs")  # fmt: skip
     sub.choices["export"].add_argument("--turn-id", required=True)
     sub.choices["regrade"].add_argument("--source-db", type=base.Path, required=True)
     sub.choices["regrade"].add_argument("--turn-id", required=True)

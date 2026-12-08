@@ -26,13 +26,25 @@ Tharun can review it. Nothing here approves, readies, merges or deploys.
 Dispatch acknowledgement: current REST docs describe a 200 body with `workflow_run_id`,
 and a 204 with no body has also been documented historically. A returned run ID is
 re-read and its identity checked. A 204 is correlated by a unique `run-name` nonce among
-dispatch runs on main created since the request, with a bounded poll. Exactly one
-matching run is required, otherwise the dispatch is not marked accepted. A returned run
-ID that reads back 404 (created but not yet visible) uses the same read-only nonce
+dispatch runs on main created since the request, with a bounded poll. A returned run ID
+that reads back 404 (created but not yet visible) uses the same read-only nonce
 correlation and must match that ID. The dispatch is never sent twice.
 
-The credential is an explicit argument. This module never reads the Keychain, `gh`
-OAuth, the environment or any file for a token.
+After an acknowledgement the result is one of three kinds:
+- `dispatched`: exactly one run with the full identity (workflow, pinned main, event,
+  run-name with this nonce, and the ACKed ID when there was one).
+- `pending_correlation`: acknowledged, but the run is not yet visible or its run-name is
+  not rendered yet (a title that is not any feedback-loop run-name). It carries the ACKed
+  run ID or None. The caller observes that exact ID, or the nonce, read-only and bounded.
+  It is never an acceptance and never a reason to push or dispatch again.
+- `needs_human`: an impossible identity (wrong workflow, main or event, another run-name,
+  an ID that differs from the ACK, or two runs with this name).
+A rejected dispatch (no acknowledgement) is `failed`.
+
+RestGitHub takes the credential as an explicit argument. GhLoginGitHub uses the operator's
+existing `gh` and `git` login instead, by running those tools, and never reads, extracts or
+holds a token value. This module never reads the Keychain, the environment or any file for
+a token.
 """
 
 import base64
@@ -60,7 +72,17 @@ DISPATCH_INPUTS = ("incident_id", "candidate_sha", "base_sha", "patch_sha256", "
 _NONCE = re.compile(r"[0-9a-f]{16}")
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _SHA1 = re.compile(r"[0-9a-f]{40}")
+_RUN_NAME = re.compile(r"feedback-loop I-[0-9]{4} [0-9a-f]{16}")
+PENDING = "pending_correlation"
 BOT = "github-actions[bot]"
+# The generated candidate is authored and committed by the app (the notify.SENDER address),
+# never by whoever runs the host, which may have no git identity at all.
+SERVICE_IDENTITY = {
+    "GIT_AUTHOR_NAME": "Feedback loop",
+    "GIT_AUTHOR_EMAIL": "feedback-loop@example.test",
+    "GIT_COMMITTER_NAME": "Feedback loop",
+    "GIT_COMMITTER_EMAIL": "feedback-loop@example.test",
+}
 
 
 def run_name(incident_id: str, nonce: str) -> str:
@@ -102,6 +124,31 @@ def candidate_matches(root: Path, base_sha: str, candidate_sha: str, patch: byte
                     for p in r.rglob("*") if p.is_file() or p.is_symlink()}  # fmt: skip
 
         return [] if files(expected) == files(actual) else ["candidate_tree_differs_from_patch"]
+
+
+def candidate_commit(root: Path, main_sha: str, patch: bytes, incident_id: str) -> str:
+    """The one-parent candidate for a fresh cause: pinned main plus the graded patch, built
+    from git objects only (a private index, no working tree or ref is touched), then checked
+    by candidate_matches like any other candidate."""
+    git = ["git", "-C", str(root)]
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp, "index"))}
+        for cmd, data in ((["read-tree", main_sha], None), (["apply", "--cached", "-"], patch)):
+            subprocess.run([*git, *cmd], env=env, input=data, capture_output=True, check=True)
+        tree = subprocess.run(
+            [*git, "write-tree"], env=env, capture_output=True, text=True, check=True
+        ).stdout.strip()
+    sha = subprocess.run(
+        [*git, "commit-tree", tree, "-p", main_sha, "-m", f"Repair {incident_id}"],
+        env={**os.environ, **SERVICE_IDENTITY},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    reasons = candidate_matches(root, main_sha, sha, patch)
+    if reasons:
+        raise RuntimeError(f"candidate commit does not match: {reasons}")
+    return sha
 
 
 def preconditions(verdict: dict, *, candidate_sha: str, main_sha: str, patch: bytes,
@@ -182,6 +229,16 @@ def _run_identity(run: dict, main_sha: str, name: str) -> list[str]:
     return reasons
 
 
+def _pending(reason: str, run_id: int | None) -> dict:
+    return {"status": PENDING, "reasons": [reason], "run_id": run_id}
+
+
+def title_not_rendered(run: dict) -> bool:
+    """The run-name is rendered after the run is created. Until then the title is not any
+    feedback-loop run-name. A different run-name is a wrong run, never pending."""
+    return not _RUN_NAME.fullmatch(run.get("display_title") or "")
+
+
 def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_s=10.0,
                            sleep=time.sleep, now=None) -> dict:  # fmt: skip
     name = run_name(inputs["incident_id"], inputs["nonce"])
@@ -195,6 +252,8 @@ def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_
             pass
         else:
             bad = _run_identity(run, main_sha, name)
+            if bad == ["run_name_mismatch"] and title_not_rendered(run):
+                return _pending("run_title_not_rendered", acked)
             if bad:
                 return {"status": "needs_human", "reasons": bad, "run_id": run.get("id")}
             return {"status": "dispatched", "run_id": run["id"], "run_url": run.get("html_url"),
@@ -216,7 +275,7 @@ def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_
                     "ack": 204 if acked is None else "200_correlated"}  # fmt: skip
         if attempt + 1 < attempts:
             sleep(wait_s)
-    return {"status": "failed", "reasons": ["run_not_found_after_dispatch"]}
+    return _pending("run_not_found_after_dispatch", acked)  # acknowledged, so never "failed"
 
 
 def publish(verdict: dict, gh, *, candidate_sha: str, main_sha: str, patch: bytes,
@@ -382,3 +441,71 @@ class RestGitHub:
                     "can_approve_pull_request_reviews"
                 )
         return out
+
+
+class GhLoginGitHub(RestGitHub):
+    """The same protocol over the operator's existing `gh api` and `git push` login. No token
+    value is read or held here. Pushes are allowlisted to the one incident's repair branch on
+    this exact origin, as a normal push (fast-forward or new branch, never forced)."""
+
+    def __init__(self, owner: str, repo: str, incident_id: str | None, *, root: Path = cg.ROOT):
+        for v in (owner, repo):
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", v):
+                raise ValueError("owner and repo must be plain GitHub names")
+        self.path, self.root = f"repos/{owner}/{repo}", root
+        self.remote = f"https://github.com/{owner}/{repo}.git"
+        self.allowed = branch_for(incident_id) if incident_id else None  # None: no push
+
+    def _call(self, method: str, path: str, body: dict | None = None):
+        cmd = [
+            "gh",
+            "api",
+            "-i",
+            "--method",
+            method,
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            f"X-GitHub-Api-Version: {API_VERSION}",
+            self.path + path,
+        ]
+        if body is not None:
+            cmd += ["--input", "-"]
+        done = subprocess.run(
+            cmd,
+            input=None if body is None else json.dumps(body),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        head, _, raw = done.stdout.replace("\r\n", "\n").partition("\n\n")
+        status = re.match(r"HTTP/\S+ (\d{3})", head)
+        if not status:
+            raise RuntimeError(f"gh api {method} gave no HTTP status (exit {done.returncode})")
+        code = int(status.group(1))
+        return code, json.loads(raw) if raw.strip() and code < 400 else None
+
+    def push_branch(self, branch: str, sha: str) -> None:
+        origin = subprocess.run(
+            ["git", "-C", str(self.root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        if branch != self.allowed or origin != self.remote or not _SHA1.fullmatch(sha):
+            raise RuntimeError("push target not allowlisted")
+        done = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.root),
+                "push",
+                "--no-verify",
+                "origin",
+                f"{sha}:refs/heads/{branch}",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if done.returncode != 0:
+            raise RuntimeError(f"push failed with exit {done.returncode}")

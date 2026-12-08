@@ -109,6 +109,20 @@ function repairAttempts(list) {
       cell("repair_attempts", a, "validation_qualifications", items))));
 }
 
+// Only runs the repair lane recorded, with its latest receipt as stored. No receipt is never
+// shown as a pass, and the receipt is plain text, not a green pill.
+function ciRuns(list) {
+  const runs = (list || []).filter((a) => a.ci_run_id);
+  if (!runs.length) {
+    return na("unavailable: no GitHub workflow run recorded. The CI verdict above was run locally");
+  }
+  return runs.map((a) => el("div", {}, `run ${a.ci_run_id}: `,
+    !Array.isArray(a.ci_receipt_reasons) ? "no CI receipt recorded yet"
+      : a.ci_receipt_reasons.length ? `receipt not accepted (${a.ci_receipt_reasons.join(", ")})`
+        : "receipt bound: run, bot statuses, sealed verdict and bot draft",
+    a.ci_receipt_at ? el("span", { class: "muted" }, ` at ${a.ci_receipt_at}`) : ""));
+}
+
 function renderIncidents(rows) {
   if (rows === null) return na("unavailable: the incidents table is missing from this DB");
   if (!rows.length) {
@@ -127,8 +141,7 @@ function renderIncidents(rows) {
         : i.pr_url ? el("a", { href: i.pr_url, rel: "noopener noreferrer" }, i.pr_url)
           : "none recorded"),
       el("dt", {}, "Repair attempt"), el("dd", {}, repairAttempts(i.repair_attempts)),
-      el("dt", {}, "CI workflow run"), el("dd", {},
-        na("unavailable: no GitHub workflow run recorded. The CI verdict above was run locally")),
+      el("dt", {}, "CI workflow run"), el("dd", {}, ciRuns(i.repair_attempts)),
       el("dt", {}, "Opened / updated"), el("dd", {}, cell("incidents", i, "opened_at", ts), " / ",
         cell("incidents", i, "updated_at", ts))),
     i.occurrences === null ? na("occurrences unavailable")

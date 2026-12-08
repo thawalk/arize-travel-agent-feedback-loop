@@ -74,7 +74,10 @@ JSON_FIELDS = {
     ("repair_attempts", "validation"): {"validation_state": "$.state",
                                         "validation_reasons": "$.reasons",
         "validation_qualifications": "$.qualifications",
-        "ci_verdict_sha256": "$.ci.verdict_sha256"},
+        "ci_verdict_sha256": "$.ci.verdict_sha256",
+        # Written only by the repair lane: its dispatched run and latest CI receipt.
+        "ci_run_id": "$.publication.run_id", "ci_receipt_reasons": "$.ci_receipts[#-1].reasons",
+        "ci_receipt_at": "$.ci_receipts[#-1].at"},
     ("repair_attempts", "checks"): {
         "regression_on_base": "$.regression_on_base.status",
         "regression_on_candidate": "$.regression_on_candidate.status",
@@ -116,6 +119,7 @@ def _read(conn, table: str, unavailable: list, order: str | None = None) -> list
             "extraction_errors",
             "validation_reasons",
             "validation_qualifications",
+            "ci_receipt_reasons",
             "boundary_base_disagree",
             "boundary_candidate_disagree",
         ):
@@ -275,12 +279,13 @@ def snapshot(db_path: Path, source: str) -> dict:
         if i.get("pr_url") and not PR_URL.fullmatch(i["pr_url"]):
             i["pr_url"] = None
             unavailable.append(f"incidents.pr_url[{i['incident_id']}]: not a GitHub PR URL")
+    ci_recorded = any(a.get("ci_run_id") for a in attempts or [])
     return {
         "version": VERSION,
         "source": source,
         "generated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
-        # Trusted CI is not integrated, so its results are always absent.
-        "unavailable": unavailable + ["ci_runs"],
+        # Trusted CI results exist only where the repair lane recorded a dispatched run.
+        "unavailable": unavailable + ([] if ci_recorded else ["ci_runs"]),
         "turns": turns,
         "incidents": incidents,
         "jobs": jobs,

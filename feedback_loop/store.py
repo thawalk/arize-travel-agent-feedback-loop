@@ -205,17 +205,20 @@ _DUE = (
 )
 
 
-def claim_job(conn, kind: str):
+def claim_job(conn, kind: str, job_id: str | None = None):
     """Claim one due job of this kind with a lease, only while attempts remain. An expired
-    lease is reclaimable and its attempt still counts."""
-    args = {"now": now(), "lease": now(LEASE_S), "kind": kind, "cap": MAX_ATTEMPTS[kind]}
+    lease is reclaimable and its attempt still counts. `job_id` claims only that job, so a
+    caller that checked a job first never ends up holding a different one."""
+    args = {"now": now(), "lease": now(LEASE_S), "kind": kind, "cap": MAX_ATTEMPTS[kind],
+            "job": job_id}  # fmt: skip
     with tx(conn):
         if kind == "investigate":  # same policy for claim and expired-lease reclaim
             block_human_only(conn)
         return conn.execute(
             "UPDATE jobs SET status='running', attempts=attempts+1, lease_until=:lease,"
             " started_at=:now WHERE job_id = (SELECT job_id FROM jobs WHERE kind=:kind"
-            f" AND attempts < :cap AND {_DUE} ORDER BY created_at LIMIT 1) RETURNING *",
+            f" AND attempts < :cap AND {_DUE} AND job_id=coalesce(:job, job_id) ORDER BY created_at"
+            " LIMIT 1) RETURNING *",
             args,
         ).fetchone()
 
