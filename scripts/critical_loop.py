@@ -146,6 +146,7 @@ def run_worker(args) -> int:
     contract = worker.CONTRACT_SHA256
     extract = base.stub_extract if args.extractor == "stub" else base._extractor("opus")
     email = worker.email_builder(contract, repro.PROJECT_ID)
+    store.connect(args.db).close()  # schema and WAL once, before lanes race on a fresh DB
     stop = threading.Event()
     lanes = [
         worker.run_lane(

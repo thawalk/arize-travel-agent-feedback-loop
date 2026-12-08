@@ -419,3 +419,24 @@ def test_unsupported_db_is_refused_before_any_write(tmp_path, version):
     ro = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     assert ro.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
     ro.close()
+
+
+def test_worker_initialises_a_fresh_db_before_any_lane_starts(tmp_path, monkeypatch):
+    """Concurrent first connects race on `PRAGMA journal_mode=WAL` and a lane thread can die
+    with `database is locked` (seen on a fresh DB). The schema and WAL must already exist
+    when the first lane is launched."""
+    db, seen, real = tmp_path / "fresh.sqlite3", [], worker.run_lane
+
+    def run_lane(connect, step, stop, **kw):
+        if not seen and not db.exists():
+            seen.append(None)
+        elif not seen:
+            probe = sqlite3.connect(db)
+            seen.append(tuple(probe.execute(f"PRAGMA {p}").fetchone()[0]
+                              for p in ("user_version", "journal_mode")))  # fmt: skip
+            probe.close()
+        return real(connect, step, stop, **kw)
+
+    monkeypatch.setattr(worker, "run_lane", run_lane)
+    assert cl.main(["worker", "--extractor", "stub", "--db", str(db), "--seconds", "0.1"]) == 0
+    assert seen == [(store.SCHEMA_VERSION, "wal")]
