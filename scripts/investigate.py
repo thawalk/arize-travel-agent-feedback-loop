@@ -13,23 +13,35 @@ Everything stored goes through privacy.sanitise_payload first.
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from agent import tools as base_tools  # noqa: E402  trusted original agent at base_sha
 from feedback_loop import candidate_grade as cg  # noqa: E402
-from feedback_loop import oracle, privacy, repair, sandbox, store  # noqa: E402
+from feedback_loop import grounding, oracle, privacy, repair, sandbox, store  # noqa: E402
+from v1_baseline import observation_from_record  # noqa: E402  the grader's view of a turn
 
-POLICY = (
-    "PROJECT DEFAULT, not a customer-approved rule: a hotel is available for a stay only when"
-    " its first available date is on or before check-in and the last night of the stay"
-    " (check-out minus one day) is on or before its last available date. The oracle uses"
-    " exactly this rule."
-)
+# The tools the oracle has truth for, each with the convention it applies.
+POLICY = {
+    "search_hotels": (
+        "PROJECT DEFAULT, not a customer-approved rule: a hotel is available for a stay only"
+        " when its first available date is on or before check-in and the last night of the"
+        " stay (check-out minus one day) is on or before its last available date. The oracle"
+        " uses exactly this rule."
+    ),
+    "search_flights": (
+        "A flight matches only from the requested origin to the requested destination, in that"
+        " direction. The flight fixtures carry no dates, so the oracle ignores the call's date"
+        " argument and cannot confirm availability on any date."
+    ),
+}
+RESULT_KEY = {"search_hotels": ("hotel", "name"), "search_flights": ("flight", "flight_number")}
 # Not blocking reasons: the trusted CI verdict decides those. Carried so nobody reads a
 # BLOCKED-for-tooling result as a semantic endorsement once those gates clear.
 QUALIFICATIONS = [
@@ -43,9 +55,38 @@ def safe(payload: dict) -> dict:
     return privacy.sanitise_payload(payload)
 
 
+class ContextRefused(Exception):
+    """A context that must not reach the SDK. Its only argument is a coarse, closed reason."""
+
+
+def captured_call(record: dict, tool: str, entity: str) -> dict:
+    """The input of the one call to `tool` in this turn's captured record whose result
+    returned `entity`. Finding evidence is audit data and is never read as arguments."""
+    kind, field = RESULT_KEY[tool]
+    want = grounding._entity_key(kind, entity)
+    found = {
+        json.dumps(call["args"], sort_keys=True)
+        for call in observation_from_record(record)[0]["tool_calls"]
+        if call["tool"] == tool
+        and isinstance(call["result"], list)
+        and any(
+            isinstance(row, dict)
+            and isinstance(row.get(field), str)
+            and grounding._entity_key(kind, row[field]) == want
+            for row in call["result"]
+        )
+    }
+    if not found:
+        raise ContextRefused("context_invocation_missing")
+    if len(found) > 1:
+        raise ContextRefused("context_invocation_ambiguous")
+    return json.loads(found.pop())
+
+
 def build_context(conn, incident_id: str, base_sha: str, until: str | None = None) -> dict:
     """Occurrences up to `until` (the claim time), so one added after the claim is never
-    fed into an investigation claimed before it."""
+    fed into an investigation claimed before it. Only a finding the grader tied to a tool
+    result, for a tool the oracle covers, is evidence, replayed with its captured call."""
     occ = conn.execute(
         "SELECT o.tool, o.rule, o.entity, o.field, o.evidence, t.scenario_id, t.record"
         " FROM occurrences o JOIN turns t USING (turn_id) WHERE o.incident_id=?"
@@ -53,27 +94,30 @@ def build_context(conn, incident_id: str, base_sha: str, until: str | None = Non
         (incident_id, until),
     ).fetchall()
     if not occ:
-        raise SystemExit(f"{incident_id} has no occurrences")
+        raise ContextRefused("context_no_occurrences")
     case_id = occ[0]["scenario_id"]
     record = json.loads(occ[0]["record"])
     evidence = []
     for o in occ:
-        details = {json.dumps(e["detail"], sort_keys=True) for e in json.loads(o["evidence"])}
-        for args in map(json.loads, sorted(details)):
-            observed = base_tools.execute_tool(o["tool"], args)
-            evidence.append(
-                {
-                    "case_id": o["scenario_id"],
-                    "rule": o["rule"],
-                    "entity": o["entity"],
-                    "field": o["field"],
-                    "tool": o["tool"],
-                    "args": args,
-                    "observed_on_base": observed,
-                    "beyond_truth": oracle.beyond_truth(o["tool"], args, observed),
-                    "policy": POLICY,
-                }
-            )
+        if o["tool"] not in POLICY:
+            raise ContextRefused("context_tool_has_no_oracle")
+        if any(e.get("source") != "tool_result" for e in json.loads(o["evidence"])):
+            raise ContextRefused("context_finding_not_tool_grounded")
+        args = captured_call(json.loads(o["record"]), o["tool"], o["entity"])
+        observed = base_tools.execute_tool(o["tool"], args)
+        evidence.append(
+            {
+                "case_id": o["scenario_id"],
+                "rule": o["rule"],
+                "entity": o["entity"],
+                "field": o["field"],
+                "tool": o["tool"],
+                "args": args,
+                "observed_on_base": observed,
+                "beyond_truth": oracle.beyond_truth(o["tool"], args, observed),
+                "policy": POLICY[o["tool"]],
+            }
+        )
     return repair.validate_context(
         {
             "incident_id": incident_id,
@@ -196,9 +240,13 @@ def run(args) -> int:
         print(json.dumps({"claimed": None}))
         return 0
     incident_id, job_id = job["incident_id"], job["job_id"]
-    context = safe(build_context(conn, incident_id, base_sha, until=job["started_at"]))
     out = Path(args.out).resolve()
     out.mkdir(parents=True)
+    try:
+        context = safe(build_context(conn, incident_id, base_sha, until=job["started_at"]))
+    except Exception as exc:  # noqa: BLE001  terminal for a human, never retried
+        reason = exc.args[0] if isinstance(exc, ContextRefused) else "context_build_error"
+        return context_failed(conn, job, base_sha, out, reason, traceback.format_exc())
     ctx_path = out / "context.json"
     ctx_path.write_text(json.dumps(context, indent=2) + "\n")
     with store.tx(conn):  # context boundary: re-check the incident policy before any child
@@ -267,6 +315,38 @@ def run(args) -> int:
         base_sha,
         args.base_grades,
     )
+    return 0
+
+
+def context_failed(conn, job, base_sha: str, out: Path, reason: str, trace: str) -> int:
+    """No context, so no child, key or model call. The job ends failed with its one attempt
+    used, an attempt row records the coarse reason and the incident goes to a human (a
+    security hold stays). The exact error is kept only in a private log, whose hash stands
+    in for the context hash that does not exist."""
+    log = out / "context_failure.log"
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(trace)
+    validation = {"state": "NO_CANDIDATE", "reasons": [reason], "qualifications": QUALIFICATIONS,
+                  "ci": None, "evidence": "no_context_no_model_call"}  # fmt: skip
+    with store.tx(conn):
+        conn.execute(
+            "INSERT INTO repair_attempts (job_id, incident_id, status, context_sha256, base_sha,"
+            " agent_source_hash, outcome, validation, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (job["job_id"], job["incident_id"], "finished",
+             hashlib.sha256(log.read_bytes()).hexdigest(), base_sha,
+             sandbox.agent_source_hash(ROOT), reason, json.dumps(validation), store.now(),
+             store.now()),
+        )  # fmt: skip
+        conn.execute(
+            "UPDATE jobs SET status='failed', finished_at=?, lease_until=NULL, last_error_class=?"
+            " WHERE job_id=?",
+            (store.now(), reason, job["job_id"]),
+        )
+        store.set_repair_status(conn, job["incident_id"], "needs_human")
+    print(json.dumps({"incident_id": job["incident_id"], "outcome": reason,
+                      "validation": validation}))  # fmt: skip
     return 0
 
 

@@ -39,7 +39,8 @@ section { background: var(--card); border: 1px solid var(--line); border-radius:
 .pill.candidate_rejected { background: var(--bad-bg); color: var(--bad); }
 .pill.UNKNOWN, .pill.failed_retryable, .pill.retrying, .pill.pending, .pill.queued,
 .pill.running, .pill.sending, .pill.BLOCKED, .pill.candidate_blocked, .pill.checking,
-.pill.attempt_running, .pill.NO_CANDIDATE { background: var(--warn-bg); color: var(--warn); }
+.pill.attempt_running, .pill.NO_CANDIDATE, .pill.held_muted { background: var(--warn-bg);
+  color: var(--warn); }
 .na { color: var(--warn); font-style: italic; }
 .empty { color: var(--muted); margin: 0; }
 .table-wrap { overflow-x: auto; }

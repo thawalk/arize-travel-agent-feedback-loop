@@ -229,6 +229,9 @@ def test_placeholder_key_on_stdin_is_blocked_before_any_client(tmp_path, monkeyp
     ctx.write_text(json.dumps(repair.control_context()))
     monkeypatch.setattr(sys, "stdin", io.StringIO(NO_KEY + "\n"))
     monkeypatch.setattr(anthropic, "Anthropic", lambda **kw: pytest.fail("client built"))
+    # main() is the child entrypoint and drops the placeholder key from its own process env.
+    # Run in-process, it would drop it for every later test, so let monkeypatch restore it.
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
     assert repair.main([str(ctx), str(tmp_path / "out")]) == 2
     assert json.loads(capsys.readouterr().out)["outcome"] == "blocked:no_key"
 

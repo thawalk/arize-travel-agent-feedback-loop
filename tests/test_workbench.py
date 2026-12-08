@@ -5,7 +5,9 @@ Controlled fixture DBs built in tmp_path. No benchmark data, model, network or K
 
 import hashlib
 import json
+import shutil
 import sqlite3
+import subprocess
 
 import pytest
 from fastapi import FastAPI
@@ -224,3 +226,34 @@ def test_recorded_ci_run_receipt_and_pr_are_shown_only_when_persisted(db):
     assert attempt["validation_state"] == "BLOCKED"  # the investigate record, unchanged
     assert "ci_runs" not in state["unavailable"]
     assert "host_grade" not in json.dumps(state)
+
+
+# Runs the real app.js in Node with a minimal DOM stub, then renders the CI run cell.
+CI_CELL_JS = r"""
+const fs = require("fs"), vm = require("vm");
+class Node {
+  constructor() { this.kids = []; }
+  append(k) { this.kids.push(k); }
+  setAttribute() {}
+  addEventListener() {}
+  get textContent() {
+    return this.kids.map((k) => (typeof k === "string" ? k : k.textContent)).join("");
+  }
+}
+const ctx = vm.createContext({ Node, navigator: {}, fetch: () => new Promise(() => {}),
+  document: { createElement: () => new Node(), getElementById: () => new Node() } });
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+const cell = (list) => vm.runInContext(`ciRuns(${JSON.stringify(list)})`, ctx).textContent;
+console.log(JSON.stringify([cell([]), cell([{ ci_verdict_sha256: null }]),
+  cell([{ ci_verdict_sha256: "ef38" }])]));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_ci_run_cell_claims_a_local_verdict_only_when_one_is_recorded():
+    app_js = store.ROOT / "feedback_loop" / "web" / "app.js"
+    out = subprocess.run(["node", "-e", CI_CELL_JS, str(app_js)], capture_output=True,
+                         text=True, check=True).stdout  # fmt: skip
+    none, no_verdict, local = json.loads(out)
+    assert none == no_verdict == "unavailable: no GitHub workflow run recorded"
+    assert local.endswith("The CI verdict above was run locally")

@@ -20,6 +20,14 @@ sink has returned for this turn's sanitised record, then released unchanged. If 
 sink raises, the client gets a plain 503 instead of the held reply, so no reply is
 completed without its turn being stored (lost-before-ack, not lost-after-ack).
 
+Generic error, with a `sink` only (the served product path, never the probes): a request
+without a conversation_id gets a minted UUID before the starter app sees it, the same shape
+the starter would mint, so a failed first turn still has a session. An HTTP 5xx reply is
+replaced by the JSON fallback {reply: GENERIC_REPLY, conversation_id, error:
+"generic_error"} with the same status. The record's `generic_error` is true exactly when
+that fallback was produced (not proof that a person saw it), and `outcome` is `ok`,
+`ok_after_tool_error` (a tool error the model recovered from), `generic_error` or `error`.
+
 Span names are fixed: `agent.turn`, `llm.messages.create`, and a tool name only when it
 is one of the starter's four tools, otherwise `tool.unknown`.
 
@@ -83,6 +91,8 @@ TRAFFIC_CLASSES = {
     "synthetic_privacy",
 }
 LOOPBACK = {"127.0.0.1", "::1"}
+GENERIC_REPLY = ("Sorry, something went wrong on our side and I could not finish that"
+                 " request. Please try again.")  # fmt: skip
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # conversation_id is client-supplied free text: non-UUIDs become a keyed hash, linkable
 # within this process only.
@@ -333,6 +343,8 @@ class TracedChat:
                 await _send_plain(send, 400, b"unknown X-Traffic-Class")
                 return
 
+        if self.sink is not None:  # served path: a failed first turn keeps its session
+            receive = await _with_conversation_id(receive)
         request_body = bytearray()
         response = {"status": None, "body": bytearray()}
         held = []  # with a sink, response messages wait here until the sink has returned
@@ -368,6 +380,7 @@ class TracedChat:
         finally:
             _current.reset(token)
             turn.end_ns = time.time_ns()
+        response["generic_error"] = self.sink is not None and (response["status"] or 0) >= 500
         try:
             await run_in_threadpool(self._finish, turn, bytes(request_body), response, error, scope)
         except Exception as exc:  # telemetry never logs content
@@ -375,6 +388,13 @@ class TracedChat:
             if self.sink is not None:  # not stored, so the reply is never completed
                 await _send_plain(send, 503, b"turn capture unavailable")
                 return
+        if response["generic_error"]:
+            cid = _json_body(bytes(request_body)).get("conversation_id")
+            body = json.dumps({"reply": GENERIC_REPLY, "conversation_id": cid,
+                               "error": "generic_error"}).encode()  # fmt: skip
+            held = [{"type": "http.response.start", "status": response["status"],
+                     "headers": [(b"content-type", JSON.encode())]},
+                    {"type": "http.response.body", "body": body}]  # fmt: skip
         for message in held:
             await send(message)
 
@@ -419,6 +439,8 @@ class TracedChat:
                 "provider": self.provider_label,
                 "http_status": response["status"],
                 "error_class": type(error).__name__ if error is not None else None,
+                "generic_error": bool(response.get("generic_error")),
+                "outcome": _turn_outcome(response, calls),
                 "privacy_status": safe.status,
                 "privacy_error_class": safe.error_class,
                 "flags": safe.flags,
@@ -642,6 +664,41 @@ def _tool_context(turn: _Turn, ok: bool, messages: list, start: int, uses, resul
         },
         ensure_ascii=False,
     )
+
+
+def _turn_outcome(response: dict, calls: list[dict]) -> str:
+    if response.get("generic_error"):
+        return "generic_error"
+    if response["status"] != 200:
+        return "error"
+    tool_error = any(c["kind"] == "TOOL" and c.get("outcome") in ("error", "exception")
+                     for c in calls)  # fmt: skip
+    return "ok_after_tool_error" if tool_error else "ok"
+
+
+async def _with_conversation_id(receive):
+    """The whole request body once, with a minted UUID conversation_id when it has none.
+    A body that is not a JSON object is passed through unchanged."""
+    raw, more = bytearray(), True
+    while more:
+        message = await receive()
+        if message["type"] != "http.request":
+            break
+        raw.extend(message.get("body", b""))
+        more = message.get("more_body", False)
+    body = _json_body(bytes(raw))
+    if body and not (isinstance(body.get("conversation_id"), str) and body["conversation_id"]):
+        raw = json.dumps({**body, "conversation_id": str(uuid.uuid4())}).encode()
+    sent = False
+
+    async def replay():
+        nonlocal sent
+        if sent:
+            return await receive()
+        sent = True
+        return {"type": "http.request", "body": bytes(raw), "more_body": False}
+
+    return replay
 
 
 def _call_summary(call: dict) -> dict:

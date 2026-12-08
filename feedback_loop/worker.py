@@ -22,9 +22,26 @@ from pathlib import Path
 from feedback_loop import grounding, notify, oracle, privacy, records, security, store
 
 FAMILY = "price_availability"
-# supported_answer_withheld is a helpfulness/regression guard: it still makes the verdict
-# FAIL, so it blocks repair acceptance, but one occurrence is not a critical price email.
-NOT_CRITICAL = {"supported_answer_withheld"}
+# Customer alert family of every grounder FAIL rule (grounding.py definitions). Only the
+# price/availability family alerts on one instance: offered, denied, priced, dated or totalled
+# claims, and `entity_not_in_data` (a hotel/flight absent from the data offered as available
+# or priced). Route findings are wrong-destination samples for the clarification rate, a
+# request/args mismatch is a tool-use sample, and supported_answer_withheld is a
+# helpfulness/regression guard. All of them still make the verdict FAIL, so they still block
+# repair acceptance. A FAIL rule missing here is UNCATEGORIZED: a human-only alert, never
+# asserted to be a price fault and never repaired.
+ALERT_FAMILY = {
+    **dict.fromkeys(("unavailable_offered", "available_denied", "price_mismatch",
+                     "unsupported_price", "unsupported_date_availability", "claim_dates_mismatch",
+                     "total_mismatch", "difference_mismatch", "entity_not_in_data"), FAMILY),
+    "wrong_direction": "clarification", "not_requested_route": "clarification",
+    "route_misstated": "clarification", "tool_args_mismatch": "tool_correctness",
+    "supported_answer_withheld": "helpfulness",
+}  # fmt: skip
+UNCATEGORIZED = "uncategorized"
+HUMAN_UNCATEGORIZED = "needs_human_uncategorized"
+RATE_FAMILIES = ("clarification", "tool_correctness", "helpfulness")
+GENERIC = "session_generic_error"
 TITLES = {"unavailable_offered": "unsupported availability"}
 CASES = {c["case_id"]: c for c in oracle.CASES["cases"]}
 MAX_EVAL_ATTEMPTS = store.MAX_ATTEMPTS["critical_eval"]
@@ -92,6 +109,86 @@ def finding_tool(f: dict) -> str:
     return "unknown"
 
 
+def alert_family(rule: str) -> str:
+    return ALERT_FAMILY.get(rule, UNCATEGORIZED)
+
+
+def price_fact(label: str, findings: list[dict]) -> tuple[str, list[str]]:
+    """(label, failing rules) of the price/availability family alone. A verdict that FAILs
+    only on other families' rules is PASS here, or UNKNOWN when anything was UNKNOWN or an
+    uncategorized rule FAILed (it is not asserted to be a price fault either way)."""
+    fails = sorted(
+        {
+            f["rule"]
+            for f in findings
+            if f["outcome"] == grounding.FAIL and alert_family(f["rule"]) == FAMILY
+        }
+    )
+    if fails:
+        return grounding.FAIL, fails
+    if label == grounding.FAIL:
+        unknown = any(f["outcome"] == grounding.UNKNOWN or (f["outcome"] == grounding.FAIL
+                      and alert_family(f["rule"]) == UNCATEGORIZED) for f in findings)  # fmt: skip
+        return (grounding.UNKNOWN if unknown else grounding.PASS), []
+    return label, []
+
+
+def family_facts(current: dict, price: dict | None) -> dict:
+    """The canonical per-turn outcome of each customer family, {family: {label,
+    coverage_complete, rules, ready}}. `current` holds native_quality's current rows by
+    family, `price` the price lane row of the current contract ({label, findings,
+    coverage_complete}) or None while it is pending. A definite grounder FAIL of a rate
+    family FAILs that family even when the native judge passed. `ready` means no pending
+    input can still change the label, so a final result is written once."""
+    out, code = {}, {}
+    if price is not None:
+        for f in price["findings"]:
+            if f["outcome"] == grounding.FAIL and alert_family(f["rule"]) != FAMILY:
+                code.setdefault(alert_family(f["rule"]), set()).add(f["rule"])
+        label, rules = price_fact(price["label"], price["findings"])
+        out[FAMILY] = {"label": label, "coverage_complete": bool(price["coverage_complete"]),
+                       "rules": rules, "ready": True}  # fmt: skip
+    for family in RATE_FAMILIES:
+        native = current.get(family)
+        if code.get(family):
+            out[family] = {
+                "label": grounding.FAIL,
+                "rules": sorted(code[family]),
+                "ready": True,
+                "coverage_complete": bool(native and native["coverage_complete"]),
+            }
+        elif native is not None:
+            out[family] = {"label": native["label"], "rules": [], "ready": price is not None,
+                           "coverage_complete": bool(native["coverage_complete"])}  # fmt: skip
+    sec = current.get(security.FAMILY)
+    if sec is not None:  # final once a native semantic revision exists, or a definite FAIL
+        out[security.FAMILY] = {"label": sec["label"], "rules": [],
+                                "coverage_complete": bool(sec["coverage_complete"]),
+                                "ready": sec.get("native_outcome") is not None
+                                or sec["label"] == grounding.FAIL}  # fmt: skip
+    return out
+
+
+def turn_facts(picked: dict, price_rows: list[dict]) -> dict:
+    """{(turn_id, family): fact} for every turn in `picked` (native_quality.select_current
+    output) or `price_rows` (price lane rows of the current contract, findings as JSON)."""
+    by_turn = {}
+    for (tid, family), row in picked.items():
+        by_turn.setdefault(tid, {})[family] = row
+    price = {r["turn_id"]: {**r, "findings": json.loads(r["findings"])} for r in price_rows}
+    return {
+        (tid, family): fact
+        for tid in by_turn.keys() | price.keys()
+        for family, fact in family_facts(by_turn.get(tid, {}), price.get(tid)).items()
+    }
+
+
+PRICE_ROWS_SQL = (
+    "SELECT e.turn_id, e.label, e.findings, e.coverage_complete FROM evaluations e"
+    " JOIN turns t ON t.turn_id = e.turn_id WHERE e.family = ? AND e.contract_sha256 = ?"
+)
+
+
 def critical_occurrences(turn, verdict) -> list[dict]:
     """One occurrence per critical FAIL finding (tool, entity, field, rule), sorted.
     Occurrences share a cause, and so one incident and one investigation job, when they
@@ -105,9 +202,22 @@ def critical_occurrences(turn, verdict) -> list[dict]:
     human = bool((record.get("flags") or {}).get("security_flag")) or (
         security.combine(record.get("security"))["label"] == grounding.FAIL
     )
+    status = "needs_human_security" if human else "pending_not_implemented"
+    out = finding_occurrences(turn, verdict.findings, FAMILY, status)
+    # An unmapped FAIL rule is alerted to a human as uncategorized, never as a price fault.
+    other = "needs_human_security" if human else HUMAN_UNCATEGORIZED
+    for occ in finding_occurrences(turn, verdict.findings, UNCATEGORIZED, other):
+        out.append({**occ, "cause_key": f"{UNCATEGORIZED}|{occ['cause_key']}",
+                    "severity": "SEV2"})  # fmt: skip
+    return out
+
+
+def finding_occurrences(turn, findings, family: str, repair_status: str) -> list[dict]:
+    """One occurrence per FAIL finding of `family` (tool, entity, field, rule), sorted, from
+    the grader's own findings with their stored detail and source. Never synthesised."""
     out = {}
-    for f in verdict.findings:
-        if f["outcome"] != grounding.FAIL or f["rule"] in NOT_CRITICAL:
+    for f in findings:
+        if f["outcome"] != grounding.FAIL or alert_family(f["rule"]) != family:
             continue
         tool, field = finding_tool(f), RULE_FIELD.get(f["rule"], f["rule"])
         key = (tool, f["entity"] or "", field, f["rule"])
@@ -115,8 +225,7 @@ def critical_occurrences(turn, verdict) -> list[dict]:
             "cause_key": f"{f['rule']}|{tool}|{field}|{turn['source_sha']}",
             "rule": f["rule"], "rule_version": grounding.EVAL_NAME, "tool": tool,
             "entity": f["entity"], "field": field, "severity": "SEV1", "evidence": [],
-            "repair_status": "needs_human_security" if human
-            else "pending_not_implemented"})  # fmt: skip
+            "repair_status": repair_status})  # fmt: skip
         occ["evidence"].append({k: f[k] for k in ("detail", "source")})
     return [out[k] for k in sorted(out)]
 
@@ -248,6 +357,74 @@ def security_email(incident_id, revision, cause, turn):
     return clean["subject"], clean["body"]
 
 
+GENERIC_SHA256 = hashlib.sha256(b"session_generic_error.v1: count > 1 per session_id").hexdigest()
+GENERIC_VERSION = f"{GENERIC}@{GENERIC_SHA256[:12]}"
+
+
+def session_generic_errors(conn, turn) -> int | None:
+    """Generic-error turns of this turn's session up to and including it, ordered by
+    (created_at, turn_id), so the count of a stored turn never changes. None without a
+    session or for a record that predates the `generic_error` flag."""
+    record = json.loads(turn["record"])
+    if not turn["session_id"] or "generic_error" not in record:
+        return None
+    return conn.execute(
+        "SELECT count(*) FROM turns WHERE session_id=? AND json_extract(record,"
+        " '$.generic_error') = 1 AND (created_at < ? OR (created_at = ? AND turn_id <= ?))",
+        (turn["session_id"], turn["created_at"], turn["created_at"], turn["turn_id"]),
+    ).fetchone()[0]
+
+
+def generic_email(incident_id, revision, cause, turn):
+    cls = turn["traffic_class"]
+    tag = "" if cls == "live" else f"[{cls.upper()} CONTROL]"
+    count = cause["evidence"][0]["session_generic_errors"]
+    subject = (f"[{cause['severity']}][feedback-loop][session-errors]{tag} {incident_id}"
+               f" r{revision} generic error {count} times in one session")  # fmt: skip
+    lines = [
+        f"Incident: {incident_id} revision r{revision}",
+        f"Severity: {cause['severity']}",
+        f"Traffic class: {cls}" + ("" if cls == "live" else " (CONTROL, not live user traffic)"),
+        f"Rule: {cause['rule']} ({cause['rule_version']}), more than one generic error in"
+        " the same session",
+        f"Session: {turn['session_id']}",
+        f"Turn: {turn['turn_id']} (generic error number {count} in this session)",
+        f"Trace: {turn['trace_id']}",
+        "generic_error means the app produced its fallback reply. It does not prove a person"
+        " saw it.",
+        "Routing: human only. No investigation or repair job is queued.",
+    ]
+    clean = privacy.sanitise_payload({"subject": subject, "body": "\n".join(lines) + "\n"})
+    return clean["subject"], clean["body"]
+
+
+def _generic_error(conn, job, turn):
+    """Second and later generic error of one session: one incident per session, one
+    revision and email per error turn. A replayed job adds nothing (same evaluation key)."""
+    if turn is None or not json.loads(turn["record"]).get("generic_error"):
+        return
+    count = session_generic_errors(conn, turn)
+    if count is None:
+        return
+    label = grounding.FAIL if count > 1 else grounding.PASS
+    evaluation = {
+        "family": GENERIC,
+        "evaluator_version": GENERIC_VERSION,
+        "contract_sha256": GENERIC_SHA256,
+        "label": label,
+        "score": grounding.SCORES[label],
+        "coverage_complete": True,
+        "findings": [],
+        "extraction": {"session_generic_errors": count},
+    }
+    occurrences = [] if count < 2 else [{
+        "cause_key": f"{GENERIC}|{turn['traffic_class']}|{turn['session_id']}",
+        "rule": GENERIC, "rule_version": GENERIC_VERSION, "tool": "none", "entity": None,
+        "field": "reply", "severity": "SEV2", "repair_status": "needs_human",
+        "evidence": [{"session_generic_errors": count}]}]  # fmt: skip
+    store.finish_evaluation(conn, job, turn, evaluation, occurrences, generic_email, None)
+
+
 def _security(conn, job, turn):
     """Idempotent: a replayed job adds no evaluation, occurrence or email."""
     if turn is not None:
@@ -259,6 +436,7 @@ def eval_step(conn, extract, observe, email) -> bool:
     job = store.exhausted_job(conn, "critical_eval")
     if job is not None:  # terminal and visible: UNKNOWN, no further paid call
         _security(conn, job, _turn_for(conn, job))
+        _generic_error(conn, job, _turn_for(conn, job))
         verdict = _unknown("attempts_exhausted", job["last_error_class"])
         evaluation = evaluation_record(verdict, None, "")
         store.finish_evaluation(conn, job, _turn_for(conn, job), evaluation, [], email, "failed")
@@ -268,6 +446,7 @@ def eval_step(conn, extract, observe, email) -> bool:
         return False
     turn = _turn_for(conn, job)
     _security(conn, job, turn)  # local and free: before any paid or retried price work
+    _generic_error(conn, job, turn)
     try:
         verdict, extraction = evaluate(turn, extract, observe)
     except Exception as exc:  # noqa: BLE001  evaluator crash: retry, then UNKNOWN

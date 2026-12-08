@@ -110,11 +110,14 @@ function repairAttempts(list) {
 }
 
 // Only runs the repair lane recorded, with its latest receipt as stored. No receipt is never
-// shown as a pass, and the receipt is plain text, not a green pill.
+// shown as a pass, and the receipt is plain text, not a green pill. The local note needs a
+// recorded verdict (only the investigate step's local gates write one).
 function ciRuns(list) {
   const runs = (list || []).filter((a) => a.ci_run_id);
   if (!runs.length) {
-    return na("unavailable: no GitHub workflow run recorded. The CI verdict above was run locally");
+    const local = (list || []).some((a) => a.ci_verdict_sha256);
+    return na("unavailable: no GitHub workflow run recorded"
+      + (local ? ". The CI verdict above was run locally" : ""));
   }
   return runs.map((a) => el("div", {}, `run ${a.ci_run_id}: `,
     !Array.isArray(a.ci_receipt_reasons) ? "no CI receipt recorded yet"
@@ -194,6 +197,10 @@ function renderCoverage(c) {
   ];
 }
 
+// Held while the AX monitor is muted: neither sent nor failed, released on unmute.
+const outboxStatus = (v) => (v === "held_muted"
+  ? el("span", { class: "pill held_muted", title: "Not sent while the AX monitor is muted" },
+    "held, AX muted") : pill(v));
 const usd = (v) => `$${v.toFixed(4)}`;
 
 function render() {
@@ -228,14 +235,14 @@ function render() {
     el("ul", {}, state.unavailable.map((u) => el("li", {}, el("code", {}, u)))));
 
   const put = (id, ...nodes) => document.querySelector(`#${id} .body`).replaceChildren(
-    ...nodes.flat());
+    ...nodes.flat().filter((n) => n !== null && n !== undefined));
   put("incidents", renderIncidents(state.incidents));
   put("jobs", tableOf("jobs", state.jobs, [["Kind", "kind"], ["Status", "status", processStatus],
     ["Attempts", "attempts"], ["Last error", "last_error_class"],
     ["Incident", "incident_id"], ["Created", "created_at", ts], ["Started", "started_at", ts],
     ["Finished", "finished_at", ts], ["Next due", "next_at", ts]]));
   put("outbox", tableOf("outbox", state.outbox, [["Key", "dedupe_key"],
-    ["Status", "status", pill], ["Attempts", "attempts"], ["SMTP", "smtp_code"],
+    ["Status", "status", outboxStatus], ["Attempts", "attempts"], ["SMTP", "smtp_code"],
     ["Last error", "last_error_class"], ["Message-ID", "message_id"],
     ["Subject", "subject"], ["Created", "created_at", ts], ["Accepted", "accepted_at", ts]]),
   el("p", { class: "muted" }, "Accepted means the SMTP server returned 250, not that a person "
@@ -249,9 +256,44 @@ function render() {
     ["USD estimate", "usd_estimate", usd, () => na("UNKNOWN")]]),
   el("p", { class: "muted" }, "USD shows UNKNOWN unless every call in the component carries "
     + "an estimate. No verified price table is applied here."));
+  put("ax-bridge", renderBridge(state.ax_bridge));
   renderProgressStatus();
   document.getElementById("chat-form").hidden = !(state.progress && state.progress.available
     && state.progress.label === "integrated");
+}
+
+// AX monitor bridge status. Green only for a connected bridge with every rate monitor
+// unmuted. Muted, missing, stale or unread states say so in words.
+function renderBridge(b) {
+  if (!b) return na("unavailable: this server does not report the AX bridge");
+  const label = { not_configured: "not configured", not_started: "not started",
+    checking: "checking", connected: "connected", error: "error (AX unreachable or unread)",
+    config_error: "config error (monitor missing or not on the fact)", stale: "stale" }[b.state]
+    || "unknown";
+  const cls = b.state === "connected" ? "PASS"
+    : ["error", "config_error"].includes(b.state) ? "FAIL" : "UNKNOWN";
+  const poll = b.poll_interval_s ? `${b.poll_interval_s} s`
+    : b.proposed_poll_s ? `not active (proposed default ${b.proposed_poll_s} s)` : "unknown";
+  return [
+    el("dl", { class: "facts" },
+      el("dt", {}, "Bridge"), el("dd", {}, el("span", { class: `pill ${cls}` }, label)),
+      el("dt", {}, "Alerting"), el("dd", {}, b.alerting === "healthy"
+        ? el("span", { class: "pill PASS" }, "ready to alert")
+        : el("span", { class: "pill UNKNOWN" }, "not alerting")),
+      el("dt", {}, "Poll interval"), el("dd", {}, poll),
+      el("dt", {}, "Last successful bridge poll"), el("dd", {}, b.last_success_at
+        ? ts(b.last_success_at) : na("none recorded")),
+      el("dt", {}, "Last attempt"), el("dd", {}, b.last_attempt_at ? ts(b.last_attempt_at) : "—"),
+      el("dt", {}, "Last error"), el("dd", {}, b.last_error_class || "—"),
+      el("dt", {}, "Monitors"), el("dd", {}, b.monitors.length
+        ? b.monitors.map((m) => el("div", {}, `${m.family} `, pill(m.status),
+          m.notifications_enabled === false ? el("span", { class: "na" }, " muted") : "",
+          m.evaluated_at ? el("span", { class: "muted" }, " AX evaluated ", ts(m.evaluated_at))
+            : ""))
+        : "none reported")),
+    b.reasons.length ? el("ul", { class: "findings" }, b.reasons.map((r) => el("li", {}, r)))
+      : null,
+    el("p", { class: "muted" }, b.delay_note)];
 }
 
 function renderProgressStatus(extra) {
@@ -343,6 +385,11 @@ async function showResult(id) {
   if (r.status === "done") {
     conversationId = r.conversation_id;
     reply.replaceChildren(el("strong", {}, "Agent: "), r.reply);
+  } else if (r.error === "generic_error") {
+    // The served fallback: keep the session so a retry counts in the same conversation.
+    conversationId = r.conversation_id;
+    reply.replaceChildren(el("strong", {}, "Agent: "), r.reply, " ",
+      el("span", { class: "na" }, `generic error, HTTP ${r.http_status}`));
   } else {
     reply.replaceChildren(el("span", { class: "na" },
       `No reply: ${r.status}${r.http_status ? ` (HTTP ${r.http_status})` : ""}`));
