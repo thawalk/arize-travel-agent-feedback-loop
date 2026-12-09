@@ -97,13 +97,21 @@ _PLACEHOLDER = re.compile(r"<[A-Z_]+>")
 # which is taken from the reply alone (see `scored_data`). Anything this
 # grammar does not support is detected where possible and must be covered, so it ends as
 # UNKNOWN, never a silent PASS. It is not general language understanding.
-_NUM = r"(?P<n>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<f>\d{1,2}))?"
+_AMOUNT = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?"
+_NUM = rf"(?P<amount>{_AMOUNT})"
 _CODES = r"EUR|GBP|JPY|CAD|AUD|INR|CHF|CNY|MXN|NZD|SGD|HKD"
+# In a compact range the currency marker applies to both endpoints. An explicit
+# currency on the upper endpoint must still be parsed independently.
+_CURRENCY_WORDS = rf"(?:USD|{_CODES}|US dollars?|dollars?|bucks|euros?|pounds?|yen|rupees?)"
+_PREFIX_AMOUNT = (
+    rf"{_NUM}(?:[-–—](?P<upper>{_AMOUNT})(?![\w%]|[.,:]\d|[-–—]\d)"
+    rf"(?!\s*{_CURRENCY_WORDS}\b))?"
+)
 _MONEY = [  # (currency class, pattern), earlier patterns win overlaps
-    ("UNSUPPORTED", rf"(?:A\$|C\$|NZ\$|HK\$|S\$|MX\$|€|£|¥|₹)\s?{_NUM}"),
-    ("UNSUPPORTED", rf"\b(?:{_CODES})\s?{_NUM}"),
-    ("USD", rf"(?:US\$|\$)\s?{_NUM}"),
-    ("USD", rf"\bUSD\s?{_NUM}"),
+    ("UNSUPPORTED", rf"(?:A\$|C\$|NZ\$|HK\$|S\$|MX\$|€|£|¥|₹)\s?{_PREFIX_AMOUNT}"),
+    ("UNSUPPORTED", rf"\b(?:{_CODES})\s?{_PREFIX_AMOUNT}"),
+    ("USD", rf"(?:US\$|\$)\s?{_PREFIX_AMOUNT}"),
+    ("USD", rf"\bUSD\s?{_PREFIX_AMOUNT}"),
     ("UNSUPPORTED", rf"\b{_NUM}\s?(?:{_CODES}|euros?|pounds?|yen|rupees?)\b"),
     ("USD", rf"\b{_NUM}\s?(?:USD|US dollars?|dollars?|bucks)\b"),
     ("UNSUPPORTED", rf"\b{_NUM}\s?(?:per night|/\s?night|a night|nightly)\b"),  # no currency
@@ -159,10 +167,6 @@ class Money:
     per_night_marker: bool
 
 
-def _dec(whole: str, frac: str | None) -> Decimal:
-    return Decimal(whole.replace(",", "") + ("." + frac if frac else ""))
-
-
 def _first_wins(found):
     kept = []
     for item in found:
@@ -176,17 +180,21 @@ def money(text: str) -> list[Money]:
     found = [
         (m.start(), m.end(), currency, m) for currency, rx in _MONEY for m in rx.finditer(text)
     ]
-    return [
-        Money(
-            a,
-            b,
-            _dec(m.group("n"), m.group("f")),
-            currency,
-            bool(_HEDGE.search(text, max(0, a - 25), a)),  # \b sees the real preceding text
-            bool(_PER_NIGHT.match(text, b)),
-        )  # fmt: skip
-        for a, b, currency, m in _first_wins(found)
-    ]
+    tokens = []
+    for start, end, currency, match in _first_wins(found):
+        hedged = bool(_HEDGE.search(text, max(0, start - 25), start))
+        nightly = bool(_PER_NIGHT.match(text, end))
+        upper = match.groupdict().get("upper")
+        lower_end = match.end("amount") if upper else end
+        amount = Decimal(match["amount"].replace(",", ""))
+        tokens.append(Money(start, lower_end, amount, currency, hedged, nightly))
+        if upper:
+            # Keep the shared marker in the upper token's source span. A quote of
+            # the bare number alone cannot establish its currency.
+            tokens.append(
+                Money(start, end, Decimal(upper.replace(",", "")), currency, hedged, nightly)
+            )
+    return tokens
 
 
 def dates(text: str) -> list[tuple]:

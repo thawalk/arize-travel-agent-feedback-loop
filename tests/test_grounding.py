@@ -481,6 +481,30 @@ def test_each_price_quote_occurrence_is_checked_on_its_own(reply, quote, basis, 
     assert g._anchor_price(price, reply, g.money(reply))[1] == error
 
 
+def test_a_price_range_anchors_only_its_two_quoted_endpoints():
+    reply = "Around $725-775 for flight + hotel"
+    amounts = g.money(reply)
+    assert [(m.amount, m.currency, m.hedged) for m in amounts] == [
+        (725, "USD", True),
+        (775, "USD", True),
+    ]
+    for amount in (725, 775):
+        price = {"amount": amount, "currency": "USD", "quote": "$725-775"}
+        assert g._anchor_price(price, reply, amounts)[0] == (amount, "USD", True)
+    for amount, quote in [(750, "$725-775"), (775, "775")]:
+        price = {"amount": amount, "currency": "USD", "quote": quote}
+        assert g._anchor_price(price, reply, amounts)[1] == "price_not_in_quote"
+
+
+def test_price_range_respects_explicit_currency_and_shared_nightly_basis():
+    reply = "£1,200–1,400.50 per night"
+    amounts = g.money(reply)
+    assert [str(m.amount) for m in amounts] == ["1200", "1400.50"]
+    assert all(m.currency == "UNSUPPORTED" and m.per_night_marker for m in amounts)
+    for separator in (" ", "\u00a0", "\n"):
+        assert [m.currency for m in g.money(f"$725-775{separator}EUR")] == ["USD", "UNSUPPORTED"]
+
+
 @pytest.mark.parametrize(
     "reply, amount, approx, errors, label, rules_",
     [
