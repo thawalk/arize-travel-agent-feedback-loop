@@ -1,6 +1,7 @@
 """Trusted publisher protocol (plan D10, amended by the audit: CI is dispatched from main).
 
-The publisher acts only on a sealed ACCEPT verdict that matches the exact candidate
+The publisher acts on a sealed ACCEPT, or a coverage-only retry from the opt-in fresh CI
+coordinator. It requires a verdict that matches the exact candidate
 commit, the current trusted harness and the pinned main SHA, so a stale verdict never
 publishes. It then resolves GitHub state before writing anything:
 
@@ -151,13 +152,33 @@ def candidate_commit(root: Path, main_sha: str, patch: bytes, incident_id: str) 
     return sha
 
 
-def preconditions(verdict: dict, *, candidate_sha: str, main_sha: str, patch: bytes,
-                  fingerprint: str, root: Path = cg.ROOT) -> list[str]:  # fmt: skip
+def preconditions(
+    verdict: dict,
+    *,
+    candidate_sha: str,
+    main_sha: str,
+    patch: bytes,
+    fingerprint: str,
+    root: Path = cg.ROOT,
+    fresh_ci_retry: bool = False,
+) -> list[str]:
     body = cg.unsealed(verdict, "verdict_sha256", "candidate_verdict")
     if body is None:
         return ["verdict_seal_invalid"]
     reasons = []
-    if body.get("verdict") != "ACCEPT" or body.get("blocking_reasons") != []:
+    blockers = body.get("blocking_reasons") or []
+    retry = (
+        fresh_ci_retry
+        and body.get("eligible_for_fresh_ci") is True
+        and body.get("verdict") == "BLOCKED"
+        and "mode" not in body
+        and bool(blockers)
+        and all(reason.startswith("inconclusive:") for reason in blockers)
+        and (body.get("unit") or {}).get("status") == "passed"
+        and body.get("regression") == {"base": "failed", "candidate": "passed"}
+        and not (body.get("invariants") or {}).get("failures")
+    )
+    if not retry and (body.get("verdict") != "ACCEPT" or body.get("blocking_reasons") != []):
         reasons.append("verdict_not_accept")
     if body.get("grade_version") != cg.GRADE_VERSION:
         reasons.append("verdict_grade_version_stale")
@@ -176,7 +197,7 @@ def preconditions(verdict: dict, *, candidate_sha: str, main_sha: str, patch: by
     if (
         coverage.get("rule") != cg.COVERAGE_RULE
         or coverage.get("base_complete") is not True
-        or coverage.get("candidate_complete") is not True
+        or coverage.get("candidate_complete") is not (not retry)
     ):
         reasons.append("verdict_coverage_incomplete")  # fmt: skip
     if body["base_sha"] != main_sha:
@@ -280,10 +301,11 @@ def dispatch_and_correlate(gh, inputs: dict, main_sha: str, *, attempts=6, wait_
 
 def publish(verdict: dict, gh, *, candidate_sha: str, main_sha: str, patch: bytes,
             fingerprint: str, root: Path = cg.ROOT, nonce: str | None = None,
-            **correlate) -> dict:  # fmt: skip
+            fresh_ci_retry: bool = False, **correlate) -> dict:  # fmt: skip
     """Push (if needed) and dispatch. Returns a result for the caller's publish job."""
     reasons = preconditions(verdict, candidate_sha=candidate_sha, main_sha=main_sha,
-                            patch=patch, fingerprint=fingerprint, root=root)  # fmt: skip
+                            patch=patch, fingerprint=fingerprint, root=root,
+                            fresh_ci_retry=fresh_ci_retry)  # fmt: skip
     if reasons:
         return {"status": "blocked", "reasons": reasons}
     incident = verdict["incident_id"]

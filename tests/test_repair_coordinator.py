@@ -121,12 +121,14 @@ def loop(repo, tmp_path, monkeypatch):  # noqa: F811
         calls["grade"].append((cmd, key))
         arg = dict(zip(cmd, cmd[1:], strict=False))
         assert "proposal" not in json.loads(open(arg["--proposal"]).read())  # the bare proposal
-        v = verdict(root, base, inventory={"cases": {"G16": {"split": "dev"}}})
+        v = verdict(
+            root, base, inventory={"cases": cg.inventory()}, **calls.get("grade_overrides", {})
+        )
         out_dir = rc.Path(arg["--out"])
         out_dir.mkdir(parents=True, exist_ok=True)
         (out_dir / f"{v['verdict_sha256']}.json").write_text(json.dumps(v))
         (out_dir / f"{v['verdict_sha256']}.repair.json").write_text(json.dumps(cg.repair_view(v)))
-        return 0
+        return 0 if v["verdict"] == "ACCEPT" else 1
 
     gh = FakeGh(base)
     monkeypatch.setattr(rc, "ROOT", root)
@@ -193,6 +195,31 @@ def test_one_due_job_runs_investigate_grade_commit_and_one_dispatch(loop):
     for name in ("journal.jsonl", "proposal.json"):
         assert stat.S_IMODE((run_dir / name).stat().st_mode) == 0o600
     assert KEY not in (run_dir / "journal.jsonl").read_text()
+
+
+@pytest.mark.parametrize("unit_status, dispatched", [("passed", True), ("failed", False)])
+def test_coverage_only_local_block_can_request_fresh_ci(loop, unit_status, dispatched):
+    loop["calls"]["grade_overrides"] = {
+        "verdict": "BLOCKED",
+        "blocking_reasons": ["inconclusive:G8"],
+        "eligible_for_fresh_ci": True,
+        "unit": {"status": unit_status},
+        "regression": {"base": "failed", "candidate": "passed"},
+        "coverage": {"rule": cg.COVERAGE_RULE, "base_complete": True, "candidate_complete": False},
+    }
+    exit_code = rc.main(loop["argv"])
+    if not dispatched:
+        assert exit_code == 1 and loop["gh"].calls == []
+        return
+    assert exit_code == 0
+    assert [call[0] for call in loop["gh"].calls] == ["push", "dispatch"]
+    assert "replay_run_id" not in loop["gh"].calls[-1][2]
+    validation = json.loads(
+        loop["conn"].execute("SELECT validation FROM repair_attempts").fetchone()[0]
+    )
+    assert validation["host_grade"]["verdict"] == "BLOCKED"
+    assert validation["host_grade"]["eligible_for_fresh_ci"] is True
+    assert incident(loop["conn"])["repair_status"] == "ci_dispatched"
 
 
 @pytest.mark.parametrize("wrong", ["branch_exists", "head_not_main"])

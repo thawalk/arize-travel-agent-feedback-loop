@@ -14,7 +14,7 @@
    BLOCKED `ci_runner_not_wired_here` record stays as it is.
 3. One host grade: scripts/grade_candidate.py with the bare proposal, the frozen grader, the
    base grades and `--live stdin`, the project Keychain key piped on stdin.
-4. Only a sealed, complete ACCEPT: the one-parent candidate commit and
+4. A sealed ACCEPT or a sealed coverage-only retry eligible for fresh CI: the candidate and
    publisher.preconditions. With --publish, main, the branch and the security hold are
    checked again, then publisher.publish runs once over the operator's gh login.
 Each step is journaled (0600, fsynced) before it starts. A run that finds an unfinished
@@ -340,7 +340,16 @@ def run(args) -> int:
             else {"verdict": None, "reasons": ["host_grade_unbound"]}
         ),
     }
-    if not bound or code != 0 or view["verdict"] != "ACCEPT":
+    fresh_ci_retry = bool(
+        bound
+        and args.publish
+        and code == 1
+        and view["verdict"] == "BLOCKED"
+        and body.get("eligible_for_fresh_ci") is True
+    )
+    if fresh_ci_retry:
+        host_grade["eligible_for_fresh_ci"] = True
+    elif not bound or code != 0 or view["verdict"] != "ACCEPT":
         return stop("stopped", "host_grade_not_accept", "host_grade_blocked", host_grade=host_grade)
     fingerprint = conn.execute(
         "SELECT fingerprint FROM incidents WHERE incident_id=?", (incident,)
@@ -353,6 +362,7 @@ def run(args) -> int:
         patch=patch,
         fingerprint=fingerprint,
         root=ROOT,
+        fresh_ci_retry=fresh_ci_retry,
     )
     journal(
         run_dir,
@@ -395,6 +405,7 @@ def run(args) -> int:
             patch=patch,
             fingerprint=fingerprint,
             root=ROOT,
+            fresh_ci_retry=fresh_ci_retry,
             nonce=nonce,
             attempts=1,  # one read here, observe() correlates read-only from the journal
         )

@@ -52,6 +52,30 @@ def all_pass():
     return {c: reps("PASS", "PASS", "PASS") for c in INV}
 
 
+def test_ci_retry_only_for_fully_observed_uncertainty():
+    inv = {"F": {"turns": 1}}
+    base = {"F": reps("PASS", "PASS", "PASS")}
+    rows = [
+        {"case_id": "F", "repeat": n, "turn_index": 0, "label": "PASS", "findings": []}
+        for n in (1, 2, 3)
+    ]
+    unknown = {"rule": "ambiguous_reference", "outcome": "UNKNOWN"}
+    rows[-1].update(label="UNKNOWN", findings=[unknown])
+    assert cg.coverage_only_ci_retry(["inconclusive:F"], base, rows, inv)
+    assert not cg.coverage_only_ci_retry(["inconclusive:F"], base, rows[:-1], inv)
+    rows[-1]["findings"] = [
+        {
+            "rule": "extraction_invalid",
+            "outcome": "UNKNOWN",
+            "detail": ["uncovered_amount", "completion_error"],
+        }
+    ]
+    assert not cg.coverage_only_ci_retry(["inconclusive:F"], base, rows, inv)
+    rows[-1]["findings"] = [unknown]
+    rows[-1]["findings"].append({"rule": "wrong_price", "outcome": "FAIL"})
+    assert not cg.coverage_only_ci_retry(["inconclusive:F"], base, rows, inv)
+
+
 def test_frozen_inventory_is_13_cases_14_turns():
     assert len(INV) == 13 and sum(v["turns"] for v in INV.values()) == 14
     assert INV["G8"] == {"split": "held_out", "turns": 2}
@@ -309,6 +333,15 @@ def test_control_good_candidate_is_accepted(frozen, monkeypatch):
         "base": {"passes": 0, "repeats": 3, "inconclusive": 0, "withheld": 0},
         "candidate": {"passes": 3, "repeats": 3, "inconclusive": 0, "withheld": 0},
     }
+
+
+def test_fresh_local_unknown_can_request_ci_while_its_grade_stays_blocked(frozen, monkeypatch):
+    observed = iter(["PASS", "PASS", "UNKNOWN+UNKNOWN"])
+    verdict = run(frozen, monkeypatch, lambda case: next(observed) if case == "G13" else "PASS")
+    assert verdict["blocking_reasons"] == ["inconclusive:G13"]
+    assert verdict["per_case"]["G13"]["base"]["passes"] == 3
+    assert verdict["per_case"]["G13"]["candidate"]["passes"] == 2
+    assert verdict["verdict"] == "BLOCKED" and verdict["eligible_for_fresh_ci"] is True
 
 
 def test_control_bad_candidate_regressing_held_out_is_blocked_and_hidden_from_repair(

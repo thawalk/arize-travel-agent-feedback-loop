@@ -406,6 +406,62 @@ def load_base_grades(grade_dir: Path | None, frozen: dict | None, inv: dict):
     return conversations(rows, inv), []
 
 
+def coverage_only_ci_retry(reasons, base, staff, inv):
+    """Permit a fresh CI observation only for uncertainty in a fully exercised candidate.
+    Missing turns and runner errors can look inconclusive in case-level counts too.
+    Check each observed turn against the same repeat in the frozen baseline so a known
+    failure cannot hide behind another turn's UNKNOWN. This never changes the grade.
+    """
+    if not reasons or any(not reason.startswith("inconclusive:") for reason in reasons):
+        return False
+    expected = {
+        (case, repeat, turn)
+        for case, spec in inv.items()
+        for repeat in REPEAT_IDS
+        for turn in range(spec["turns"])
+    }
+    # A baseline with incomplete repeats cannot establish whether a regression occurred.
+    if any(base.get(c, {}).get(r, {}).get("label") not in CONCLUSIVE for c, r, _ in expected):
+        return False
+    observed_unknown = False
+    for row in staff:
+        key = (row["case_id"], row["repeat"], row.get("turn_index"))
+        if key not in expected or "error" in row:
+            return False
+        expected.remove(key)
+        was_pass = base[key[0]][key[1]]["label"] == grounding.PASS
+        if was_pass and row["label"] in (grounding.FAIL, grounding.NOT_APPLICABLE):
+            return False
+        for finding in row["findings"]:
+            if was_pass and finding["outcome"] == grounding.FAIL:
+                return False
+            if finding["outcome"] == grounding.UNKNOWN:
+                # A provider or evaluator error needs investigation before spending on CI.
+                if finding["rule"] not in {
+                    "extraction_invalid",
+                    "ambiguous_reference",
+                    "no_truth_for_claim",
+                    "masked_evidence",
+                    "masked_tool_args",
+                    "non_usd_price",
+                    "unverifiable_total",
+                }:
+                    return False
+                if finding["rule"] == "extraction_invalid" and any(
+                    code
+                    in {
+                        "completion_error",
+                        "completion_model_mismatch",
+                        "completion_truncated",
+                        "completion_refusal",
+                    }
+                    for code in finding.get("detail") or []
+                ):
+                    return False
+                observed_unknown = True
+    return observed_unknown and not expected
+
+
 def paired_gate(base: dict, candidate: dict, inv: dict, target: str | None) -> dict:
     """Per-case gate over the full frozen inventory, no averages."""
     reasons, per_case = [], {}
@@ -837,6 +893,8 @@ def validate(
         "usage": usage,
         "staff_detail": _sanitised(staff, sanitise),
     }
+    if replay is None and coverage_only_ci_retry(reasons, base, staff, inv):
+        body["eligible_for_fresh_ci"] = True
     if replay is not None:  # fresh verdicts keep their exact shape
         body.update({"mode": "cached_evidence", "provenance": replay["provenance"]})
     return seal(body, "verdict_sha256")
