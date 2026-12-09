@@ -48,8 +48,9 @@ def test_blocked_only_by_inconclusive_coverage_is_eligible_and_body_hides_held_o
     assert rrp.eligibility(v, cg.repair_view(v), RUN) == []
     body = rrp.pr_body(v, RUN, "c" * 40, "d" * 40)
     assert body.startswith("**NOT ACCEPTED - evaluation coverage incomplete**")
-    assert "HX" not in body and "G16: base 0/3 -> candidate 3/3" in body
-    assert "Protected evaluation coverage incomplete: yes" in body
+    assert body.count("```") == 2
+    assert "HX" not in body and "Target DEV G16: 0/3 -> 3/3" in body
+    assert "Protected evaluation coverage incomplete." in body
 
 
 @pytest.mark.parametrize("over, reason", [
@@ -164,6 +165,10 @@ def fake_gh(monkeypatch):
     real_run = subprocess.run
 
     def fake_run(cmd, **kw):
+        if cmd[0] == "git" and cmd[3:5] == ["diff", "--name-only"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "agent/tools.py\ntests/regression/test_I_0001.py\n"
+            )
         if cmd[:2] != ["gh", "pr"]:
             return real_run(cmd, **kw)  # local `git init` of the temp dir only
         created.append(cmd)
@@ -296,3 +301,55 @@ def test_report_workflow_runs_only_after_a_trusted_feedback_loop_run():
         assert guard in job["if"]
     assert set(job["permissions"]) == {"contents", "actions", "pull-requests"}
     assert "statuses" not in job["permissions"]
+
+
+def test_blocked_fingerprint_cannot_deduplicate_as_an_accepted_draft(repo):  # noqa: F811
+    from test_publisher import FP, FakeGitHub, bot_pr, publish
+
+    root, base, candidate = repo
+    body = rrp.pr_body(verdict(base), RUN, candidate, base, fingerprint=FP)
+    assert f"fingerprint: {FP}" in body.splitlines()
+    assert f"candidate: {candidate}" not in body.splitlines()
+    gh = FakeGitHub(base, branch=candidate, prs=[bot_pr(candidate, body=body)], ack=(500, None))
+    assert publish(gh, root, base, candidate)["status"] == "failed"
+    assert [c[0] for c in gh.calls] == ["dispatch"]
+
+
+@pytest.mark.parametrize("calls", [0, 3, None])
+def test_cached_description_uses_recorded_calls_and_only_dev_diagnostics(calls):
+    v = verdict(
+        mode="cached_evidence",
+        provenance={"source_run_id": "42", "new_model_calls": calls},
+        staff_detail=[
+            {
+                "case_id": "G16",
+                "label": "UNKNOWN",
+                "findings": [{"rule": "extraction_invalid", "detail": ["uncovered_date"]}],
+            },
+            {
+                "case_id": "HX",
+                "label": "UNKNOWN",
+                "findings": [{"rule": "extraction_invalid", "detail": ["secret held-out text"]}],
+            },
+        ],
+    )
+    body = rrp.pr_body(v, RUN, "c" * 40, "d" * 40)
+    assert ("Zero new model calls." in body) is (calls == 0)
+    assert ("No new agent answers were generated." in body) is (calls == 0)
+    if calls != 0:
+        assert "without generating new agent answers" not in body
+    assert "DEV G16: a date mention was not fully captured." in body
+    assert "HX" not in body and "secret held-out text" not in body
+    with pytest.raises(ValueError, match="seal"):
+        rrp.pr_body({**v, "verdict": "ACCEPT"}, RUN, "c" * 40, "d" * 40)
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ({"usage": [{"model": "recorded-agent"}]}, "CI generated fresh candidate conversations"),
+    ({}, "Execution mode was not recorded"),
+])  # fmt: skip
+def test_description_does_not_assume_saved_or_fresh_execution(extra, expected):
+    body = rrp.pr_body(verdict(**extra), RUN, "c" * 40, "d" * 40)
+    assert expected in body
+    assert "without generating new agent answers" not in body
+    assert "Zero new model calls" not in body

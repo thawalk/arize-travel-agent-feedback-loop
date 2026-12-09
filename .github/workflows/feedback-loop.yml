@@ -56,6 +56,7 @@ jobs:
     outputs:
       unit: ${{ steps.verdict.outputs.unit || steps.replay.outputs.unit }}
       gate: ${{ steps.verdict.outputs.gate || steps.replay.outputs.gate }}
+      pr_description: ${{ steps.verdict.outputs.pr_description || steps.replay.outputs.pr_description }}
     steps:
       - name: Validate inputs as data
         run: |
@@ -186,6 +187,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       UNIT: ${{ needs.grade.outputs.unit }}
       GATE: ${{ needs.grade.outputs.gate }}
+      PR_DESCRIPTION: ${{ needs.grade.outputs.pr_description }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Post statuses on the exact candidate SHA
@@ -214,19 +216,19 @@ jobs:
           [[ "$FINGERPRINT" =~ ^[0-9a-f]{64}$ ]] || exit 1
           [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          mode=""
-          if [[ -n "${REPLAY_RUN_ID:-}" ]]; then
-            [[ "$REPLAY_RUN_ID" =~ ^[0-9]{1,20}$ ]] || exit 1
-            [[ "$SOURCE_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
-            mode=$(printf 'Cached-evidence regrade of source run %s, not a fresh agent execution. The same captured candidate turns of source candidate %s were regraded under the current main kernel and frozen reference, with fresh sandbox unit, regression and boundary gates and 0 new model calls.\n\nsource run: %s/%s/actions/runs/%s' \
-              "$REPLAY_RUN_ID" "$SOURCE_CANDIDATE_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$REPLAY_RUN_ID")
-            mode+=$'\n\n'  # $(...) dropped the trailing blank line
-          fi
+          # JSON comes from the sealed grade on trusted main, never candidate code.
+          python3 - <<'PYRENDER'
+          import json, os
+          from pathlib import Path
+          description = json.loads(os.environ["PR_DESCRIPTION"])
+          Path("pr-title.txt").write_text(description["title"])
+          Path("pr-body.md").write_text(description["body"].rstrip("\n"))
+          PYRENDER
           head="repair/$INCIDENT_ID"
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$head" | jq -r .object.sha)" == "$CANDIDATE_SHA" ]] || exit 1
-          title="Repair $INCIDENT_ID"
-          body=$(printf '%sAutomated repair candidate for %s. Trusted CI on main graded it: feedback-loop/unit success, feedback-loop/v1-gate success.\n\ngrader run: %s\nbase (main at grade time): %s\ncandidate: %s\npublisher local verdict sha256 (dispatch input, not the CI verdict): %s\nfingerprint: %s\n\nHeld-out details are staff artifacts on the run. Human review required.\n' \
-            "$mode" "$INCIDENT_ID" "$RUN_URL" "$BASE_SHA" "$CANDIDATE_SHA" "$VERDICT_SHA256" "$FINGERPRINT")
+          title=$(cat pr-title.txt)
+          body=$(cat pr-body.md)
+          # shellcheck disable=SC2016 # jq receives the literal variable names.
           ours='.state == "open" and .draft == true and .user.login == "github-actions[bot]"
             and .base.ref == "main" and .base.repo.full_name == $repo and .head.ref == $head
             and .head.repo.full_name == $repo and .head.sha == $sha'
@@ -238,7 +240,7 @@ jobs:
           open=$(prs)
           case "$(jq length <<< "$open")" in
             0) gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$head" \
-                 --title "$title" --body "$body" ;;
+                 --title "$title" --body-file pr-body.md ;;
             1) number=$(jq -r '.[0].number' <<< "$open")
                [[ "$number" =~ ^[0-9]+$ ]] || exit 1
                if ! check ".[0] | $ours" <<< "$open"; then

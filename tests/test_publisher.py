@@ -327,7 +327,8 @@ if a[:2] == ["pr", "create"]:
     repo = {"full_name": os.environ["GITHUB_REPOSITORY"]}
     s["prs"].append({"number": 4, "state": "open", "draft": "--draft" in a,
                      "user": {"login": "github-actions[bot]"}, "title": val("--title"),
-                     "body": val("--body"), "base": {"ref": val("--base"), "repo": repo},
+                     "body": val("--body") if "--body" in a else open(val("--body-file")).read(),
+                     "base": {"ref": val("--base"), "repo": repo},
                      "head": {"ref": val("--head"), "sha": s["branch"], "repo": repo}})
     out = "https://github.com/o/r/pull/4"
 elif "PATCH" in a:
@@ -353,7 +354,7 @@ print(out if isinstance(out, str) else json.dumps(out))
     ([bot_pr("c" * 40, number=3)], {"gate": "error"}, False),
 ])  # fmt: skip
 def test_passing_grade_refreshes_only_the_exact_bot_draft_and_reads_it_back(
-    tmp_path, prs, state, ok
+    tmp_path, prs, state, ok, monkeypatch
 ):
     yaml = pytest.importorskip("yaml")
     report = yaml.safe_load(WORKFLOW.read_text())["jobs"]["report"]
@@ -373,7 +374,62 @@ def test_passing_grade_refreshes_only_the_exact_bot_draft_and_reads_it_back(
            "FINGERPRINT": FP, "CANDIDATE_SHA": "c" * 40, "BASE_SHA": "b" * 40,
            "VERDICT_SHA256": "d" * 64, "RUN_URL": run_url, "GITHUB_REPOSITORY": "o/r",
            "GITHUB_REPOSITORY_OWNER": "o"}  # fmt: skip
-    code = subprocess.run(["bash", "-c", step["run"]], env=env).returncode
+    # Exercise the real grade-output producer before the workflow decodes its JSON.
+    import grade_candidate
+
+    pair = {"base": {"passes": 0, "repeats": 3, "inconclusive": 0},
+            "candidate": {"passes": 3, "repeats": 3, "inconclusive": 0}}  # fmt: skip
+    control = cg.seal({
+        "kind": "candidate_verdict", "grade_version": cg.GRADE_VERSION,
+        "verdict": "ACCEPT", "blocking_reasons": [], "incident_id": "I-0001",
+        "base_sha": "b" * 40, "patch_sha256": cg.sha256(PATCH), "target_case": "G16",
+        "inventory": {"repeats": 3, "cases": {"G16": {"split": "dev"}}},
+        "per_case": {"G16": pair}, "unit": {"status": "passed"},
+        "regression": {"base": "failed", "candidate": "passed"},
+        "invariants": {"status": "passed", "stays": 27},
+        "coverage": {"cases_graded": 1, "cases_planned": 1, "base_complete": True,
+                     "candidate_complete": True},
+        "mode": "cached_evidence", "provenance": {"new_model_calls": 0, "source_run_id": "42"},
+    }, "verdict_sha256")  # fmt: skip
+    monkeypatch.setattr(cg, "validate", lambda **_: control)
+    monkeypatch.setattr(grade_candidate, "_sandbox_factory", lambda: None)
+    for key, value in {
+        **env,
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_RUN_ID": "99",
+    }.items():
+        monkeypatch.setenv(key, value)
+    patch = tmp_path / "candidate.patch"
+    # Added file content can resemble a diff header. It is not a changed path.
+    crafted = PATCH.replace(
+        b"@@ -0,0 +1 @@\n+def test_control(): pass\n",
+        b'@@ -0,0 +1,4 @@\n+"""\n+++ b/fabricated.py\n+"""\n+def test_control(): pass\n',
+    )
+    patch.write_bytes(crafted)
+    output = tmp_path / "outputs"
+    assert (
+        grade_candidate.main(
+            [
+                "--patch",
+                str(patch),
+                "--base-sha",
+                "b" * 40,
+                "--target-case",
+                "G16",
+                "--ci-identity",
+                "I-0001",
+                "--out",
+                str(tmp_path / "grades"),
+                "--github-output",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    emitted = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    env["PR_DESCRIPTION"] = emitted["pr_description"]
+    assert "fabricated.py" not in json.loads(env["PR_DESCRIPTION"])["body"]
+    code = subprocess.run(["bash", "-c", step["run"]], env=env, cwd=tmp_path).returncode
     after = json.loads(st.read_text())
     writes = [c for c in after["calls"] if c[:2] == ["pr", "create"] or "PATCH" in c]
     assert (code == 0) is ok
@@ -384,7 +440,7 @@ def test_passing_grade_refreshes_only_the_exact_bot_draft_and_reads_it_back(
         return
     assert len(writes) == 1 and (prs == []) == ("--draft" in writes[0])
     (pr,) = after["prs"]
-    assert pr["title"] == "Repair I-0001" and pr["draft"] is True
+    assert pr["title"] == "Full-stay hotel availability repair (I-0001)" and pr["draft"] is True
     body = pr["body"]
     for needed in (run_url, "b" * 40, "c" * 40, f"fingerprint: {FP}", "not the CI verdict"):
         assert needed in body

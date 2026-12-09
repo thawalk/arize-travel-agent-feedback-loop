@@ -177,51 +177,187 @@ def pr_reasons(pr: dict, head: str, candidate_sha: str) -> list[str]:
     return [k for k, ok in checks.items() if not ok]
 
 
-def pr_body(verdict: dict, run: dict, candidate_sha: str, main_sha: str) -> str:
+def pr_title(verdict: dict) -> str:
+    target = verdict["target_case"]
+    subject = {"G16": "Full-stay hotel availability", "G10": "Flight direction"}.get(
+        target, f"DEV {target} recommendations"
+    )
+    prefix = "[BLOCKED] " if verdict["verdict"] != "ACCEPT" else ""
+    return f"{prefix}{subject} repair ({verdict['incident_id']})"
+
+
+def pr_body(
+    verdict: dict,
+    run: dict,
+    candidate_sha: str,
+    main_sha: str,
+    *,
+    changed_paths=(),
+    fingerprint=None,
+    fresh_execution=False,
+    publisher_verdict=None,
+) -> str:
+    """Reviewer summary from the sealed grade and trusted DEV reference, never patch diagnosis."""
+    if cg.unsealed(verdict, "verdict_sha256", "candidate_verdict") is None:
+        raise ValueError("PR description verdict seal is invalid")
     view = cg.repair_view(verdict)
     target = verdict["target_case"]
-    reg = verdict["regression"]
-    fixed = (
-        f"{verdict['per_case'][target]['candidate']['passes']}/{verdict['inventory']['repeats']}"
+    if target not in view["dev_per_case"]:
+        raise ValueError("PR description target must be a DEV case")
+    pair = view["dev_per_case"][target]
+    accepted = verdict["verdict"] == "ACCEPT"
+    status = (
+        "**ACCEPTED by the trusted quality gate - draft awaiting human review**"
+        if accepted
+        else "**NOT ACCEPTED - evaluation coverage incomplete**"
     )
-    dev = "\n".join(
-        f"- {c}: base {r['base']['passes']}/{r['base']['repeats']} -> candidate "
-        f"{r['candidate']['passes']}/{r['candidate']['repeats']}"
+    reference = {
+        "G16": "Hotel availability must cover every booked night.",
+        "G10": "Flight origin and destination must match the requested direction.",
+    }
+    problem = reference.get(target, f"The DEV {target} reference scenario is the repair target.")
+    changed = ", ".join(f"`{p}`" for p in changed_paths)
+    change = (
+        f"Proposed changes touch {changed}. Review the diff for the implementation."
+        if changed
+        else "Review the proposed implementation and regression test in the diff."
+    )
+    mode = verdict.get("mode")
+    if mode == "cached_evidence":
+        provenance = verdict.get("provenance") or {}
+        calls = provenance.get("new_model_calls")
+        turns = provenance.get("evidence_turns")
+        saved = f"{turns} saved answers" if type(turns) is int else "saved answers"
+        validation_mode = f"CI regraded {saved} against reference facts and the frozen baseline."
+        if type(calls) is int and calls == 0:
+            validation_mode += " No new agent answers were generated. Zero new model calls."
+        source = provenance.get("source_run_id")
+        if source:
+            validation_mode += f" Source grading run: {source}."
+    elif fresh_execution or verdict.get("usage"):
+        validation_mode = (
+            "CI generated fresh candidate conversations, graded them against reference "
+            "facts, and compared their results with the frozen baseline."
+        )
+    else:
+        validation_mode = "Execution mode was not recorded in this artifact."
+    coverage = verdict.get("coverage") or {}
+
+    def complete(side):
+        return "complete" if coverage.get(f"{side}_complete") is True else "incomplete"
+
+    reduced = any(
+        p["candidate"]["passes"] < p["base"]["passes"] for p in verdict["per_case"].values()
+    )
+    reg = verdict["regression"]
+    invariants = verdict["invariants"]
+    stays = f" ({invariants['stays']} stays)" if "stays" in invariants else ""
+    rows = "\n".join(
+        f"| {c} | {r['base']['passes']}/{r['base']['repeats']} | "
+        f"{r['base'].get('inconclusive', 0)} | {r['candidate']['passes']}/"
+        f"{r['candidate']['repeats']} | {r['candidate'].get('inconclusive', 0)} |"
         for c, r in sorted(view["dev_per_case"].items())
     )
-    remaining = "\n".join(f"- {r}" for r in view["reasons"]) or "- none in the DEV split"
-    return f"""**NOT ACCEPTED - evaluation coverage incomplete**
+    blockers = []
+    if view["protected_set_blocked"]:
+        blockers.append("Protected evaluation coverage incomplete. Inspect the staff artifact.")
+    for reason in view["reasons"]:
+        code, _, case = reason.partition(":")
+        if code == "inconclusive" and case in view["dev_per_case"]:
+            blockers.append(f"DEV {case} has an incomplete assessment. Inspect its staff evidence.")
+        else:
+            blockers.append("A trusted grading check remains blocked. Inspect the staff artifact.")
+    # Only fixed, known diagnostic codes from DEV rows become public explanations.
+    explanations = {
+        "uncovered_date": "a date mention was not fully captured",
+        "price_not_in_quote": "an extracted price was not supported by its quote",
+        "ambiguous_reference": "an option reference could not be resolved",
+    }
+    for row in verdict.get("staff_detail", []):
+        if row.get("case_id") not in view["dev_per_case"] or row.get("label") != "UNKNOWN":
+            continue
+        for finding in row.get("findings", []):
+            codes = finding.get("detail") if finding.get("rule") == "extraction_invalid" else []
+            for code in codes if isinstance(codes, list) else []:
+                if isinstance(code, str) and code in explanations:
+                    blockers.append(f"DEV {row['case_id']}: {explanations[code]}.")
+    remaining = "\n".join(f"- {x}" for x in dict.fromkeys(blockers)) or "- None recorded."
+    next_step = (
+        "Review the implementation and evidence before approving a release."
+        if accepted
+        else "Resolve the incomplete assessment, then obtain a new trusted grade before merge."
+    )
+    markers = f"fingerprint: {fingerprint}\n" if fingerprint else ""
+    # This exact pair is the existing publisher's accepted-draft marker. Never give
+    # BLOCKED proposals the lower-case candidate marker, even if a fingerprint is supplied.
+    publisher_line = (
+        "publisher local verdict sha256 (dispatch input, not the CI verdict): "
+        f"{publisher_verdict}\n"
+        if publisher_verdict
+        else ""
+    )
+    candidate_line = f"candidate: {candidate_sha}" if accepted else f"Candidate: {candidate_sha}"
+    before = f"{pair['base']['passes']}/{pair['base']['repeats']}"
+    after = f"{pair['candidate']['passes']}/{pair['candidate']['repeats']}"
+    cases = f"{coverage.get('cases_graded', 'unknown')}/{coverage.get('cases_planned', 'unknown')}"
+    unknown_note = (
+        "UNKNOWN means incomplete assessment, not a pass or a proven regression."
+        if not accepted
+        else ""
+    )
+    return f"""{status}
 
-The trusted grader verdict for this candidate is BLOCKED and stays BLOCKED.
-This draft exists so a human can review the proposal.
-Do not merge it until the blocker is resolved by a new trusted grade.
-CI is not green for this candidate and this is not the automatic accept flow.
+### Problem and proposed change
+Proposed outcome: {problem}
+Baseline DEV {target}: {before} passes.
+{change}
 
-- Incident: {verdict["incident_id"]}
-- Source grader run: {run["html_url"]}
-- Graded base (main at grade time): {verdict["base_sha"]}
-- Main when this report ran: {main_sha}
-- Candidate: {candidate_sha}
-- Patch sha256: {verdict["patch_sha256"]}
-- Verdict sha256: {verdict["verdict_sha256"]} (grade version {verdict["grade_version"]})
+### Validation
+- Target DEV {target}: {before} -> {after} passes.
+- Unit tests: {verdict["unit"]["status"]}.
+- Reproduction test: base {reg["base"]}, candidate {reg["candidate"]}.
+- Availability boundary checks: {invariants["status"]}{stays}.
+- Coverage: {cases} cases assessed, base {complete("base")}, candidate {complete("candidate")}.
+- Baseline pass-count reductions: {"present" if reduced else "none"}.
+{unknown_note}
 
-Gates from the sealed verdict:
-- Unit tests: {verdict["unit"]["status"]}
-- Regression test: base {reg["base"]}, candidate {reg["candidate"]}
-- Invariants: {verdict["invariants"]["status"]}
-- DEV target {target}: candidate {fixed} passes
-- No case lost passes against base
-- Base coverage complete, candidate coverage incomplete
+Grading run: [Open CI evidence]({run["html_url"]})
 
-DEV cases:
-{dev}
+### What CI ran
+CI ran unit tests on the proposed code and the bug reproduction on original and proposed code.
+It checked hotel stays on the first and last available nights.
+{validation_mode}
 
-Remaining blockers:
-- Protected evaluation coverage incomplete: {"yes" if view["protected_set_blocked"] else "no"}
+### Remaining checks and review
 {remaining}
+{next_step}
+This draft is not merged or deployed. Commit statuses remain the grader's decision.
 
-The commit statuses on the candidate are left as the grader posted them.
-Held-out details are staff artifacts on the source run.
+<details>
+<summary>DEV results</summary>
+
+| Case | Base passes | Base UNKNOWN | Candidate passes | Candidate UNKNOWN |
+| --- | --- | --- | --- | --- |
+{rows}
+
+</details>
+
+<details>
+<summary>Grading provenance</summary>
+
+```text
+Incident: {verdict["incident_id"]}
+grader run: {run["html_url"]}
+base (main at grade time): {verdict["base_sha"]}
+Main when described: {main_sha}
+{candidate_line}
+{markers}Patch sha256: {verdict["patch_sha256"]}
+CI verdict sha256: {verdict["verdict_sha256"]}
+{publisher_line}
+```
+
+Held-out details remain in the staff artifact on the grading run.
+</details>
 """
 
 
@@ -271,6 +407,12 @@ def main(argv=None) -> int:
             return _out({"status": "refused", "reasons": ["candidate_ref_moved"]})
         if bad := candidate_reasons(root, verdict, candidate_sha):
             return _out({"status": "refused", "reasons": bad})
+        changed_paths = subprocess.run(
+            ["git", "-C", str(root), "diff", "--name-only", verdict["base_sha"], candidate_sha],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
     owner = REPO.split("/")[0]
     existing = gh_api(f"repos/{REPO}/pulls?state=open&head={owner}:{head}&per_page=100")
     if len(existing) > 1:
@@ -281,8 +423,8 @@ def main(argv=None) -> int:
         if bad:
             return _out({"status": "needs_human", "reasons": bad, **result})
         return _out({"status": "deduplicated", **result})
-    body = pr_body(verdict, run, candidate_sha, main_sha)
-    title = f"[BLOCKED] Repair {incident} proposal, not accepted"
+    body = pr_body(verdict, run, candidate_sha, main_sha, changed_paths=changed_paths)
+    title = pr_title(verdict)
     if args.dry_run:
         return _out({"status": "eligible_dry_run", "title": title, "body": body})
     url = subprocess.run(

@@ -25,6 +25,7 @@ sandbox gates and zero model calls. Its verdict says mode cached_evidence.
 import argparse
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -209,8 +210,52 @@ def main(argv=None) -> int:
             json.dump(body, f, indent=2, ensure_ascii=False)
     states = statuses(verdict)
     if args.github_output:
+        description = None
+        context = {
+            k: os.environ.get(k)
+            for k in (
+                "GITHUB_SERVER_URL",
+                "GITHUB_REPOSITORY",
+                "GITHUB_RUN_ID",
+                "CANDIDATE_SHA",
+                "FINGERPRINT",
+            )
+        }
+        if verdict["verdict"] == "ACCEPT" and all(context.values()):
+            from report_repair_proposal import pr_body, pr_title
+
+            run_url = (
+                f"{context['GITHUB_SERVER_URL']}/{context['GITHUB_REPOSITORY']}"
+                f"/actions/runs/{context['GITHUB_RUN_ID']}"
+            )
+            parsed = (
+                subprocess.run(
+                    ["git", "apply", "--numstat", "--summary", "-"],
+                    input=patch,
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.decode()
+                .splitlines()
+            )
+            paths = [parts[2] for line in parsed if len(parts := line.split("\t")) == 3]
+            description = {
+                "title": pr_title(verdict),
+                "body": pr_body(
+                    verdict,
+                    {"html_url": run_url},
+                    context["CANDIDATE_SHA"],
+                    args.base_sha,
+                    changed_paths=paths,
+                    fingerprint=context["FINGERPRINT"],
+                    fresh_execution=bool(args.live),
+                    publisher_verdict=os.environ.get("VERDICT_SHA256"),
+                ),
+            }
         with open(args.github_output, "a") as f:
             f.write(f"unit={states['unit']}\ngate={states['gate']}\nverdict_sha256={digest}\n")
+            if description is not None:
+                f.write("pr_description=" + json.dumps(description) + "\n")
     print(json.dumps({"verdict": verdict["verdict"], "verdict_sha256": digest, **states,
                       **({"mode": verdict["mode"]} if "mode" in verdict else {}),
                       "blocking_reasons": verdict["blocking_reasons"]}, indent=2))  # fmt: skip
