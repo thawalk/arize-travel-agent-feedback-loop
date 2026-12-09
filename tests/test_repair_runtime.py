@@ -145,6 +145,9 @@ def test_read_and_write_refusals(tmp_path):
     assert s.dispatch("read_file", {"path": "agent/tools.py"}) == {"error": "path_refused"}
     assert (ROOT / "data" / "hotels.json").read_bytes()[:1] == b"["  # target untouched
     assert s.dispatch("nope", {}) == {"error": "unknown_tool"}
+    assert s.dispatch(
+        "run_tool", {"source": "other", "name": "search_hotels", "arguments": {}}
+    ) == {"error": "invalid_arguments"}
     assert s.dispatch("read_file", {"path": "agent/tools.py", "x": 1}) == {
         "error": "invalid_arguments"
     }

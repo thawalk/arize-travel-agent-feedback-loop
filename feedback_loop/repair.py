@@ -31,6 +31,7 @@ from feedback_loop.sandbox import (
     DATA_FILES,
     HARNESS,
     REVIEWED_TESTS,
+    SOURCES,
     SandboxError,
     ToolSandbox,
     agent_source_hash,
@@ -105,7 +106,7 @@ TOOLS = [
         "description": "Call one agent tool on base or candidate code in the sandbox.",
         "input_schema": _obj(
             {
-                "source": {"type": "string", "enum": ["base", "candidate"]},
+                "source": {"type": "string", "enum": list(SOURCES)},
                 "name": _STR,
                 "arguments": {"type": "object"},
             },
@@ -223,7 +224,7 @@ class RepairSession:
         return {"path": path, "bytes": len(content.encode())}
 
     def run_tool(self, source, name, arguments) -> dict:
-        if source not in ("base", "candidate") or not isinstance(arguments, dict):
+        if source not in SOURCES or not isinstance(arguments, dict):
             raise ToolError("invalid_arguments")
         return {"source": source, "result": self.sandbox.run_tool(name, arguments, source)}
 
