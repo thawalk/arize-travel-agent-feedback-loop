@@ -244,8 +244,21 @@ const ctx = vm.createContext({ Node, navigator: {}, fetch: () => new Promise(() 
   document: { createElement: () => new Node(), getElementById: () => new Node() } });
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
 const cell = (list) => vm.runInContext(`ciRuns(${JSON.stringify(list)})`, ctx).textContent;
+const ci = (overrides) => Object.assign({ ci_status: "accepted", verdict: "ACCEPT", stale: false,
+  pr_state: "open", review_state: "review_pending", is_draft: true, target_case: "G16",
+  base_passes: 0, base_repeats: 3, candidate_passes: 3, candidate_repeats: 3,
+  cases_graded: 1, coverage_complete: true, no_regressions: true, unit_status: "passed",
+  mode: "live", candidate_sha: "a".repeat(40) }, overrides);
+const status = (overrides) => {
+  const value = ci(overrides);
+  return [vm.runInContext(`currentCIClassification(${JSON.stringify(value)})`, ctx),
+    vm.runInContext(`currentFixStatus(${JSON.stringify(value)})`, ctx).textContent,
+    vm.runInContext(`currentCI(${JSON.stringify(value)}, "candidate_blocked")`, ctx).textContent];
+};
 console.log(JSON.stringify([cell([]), cell([{ ci_verdict_sha256: null }]),
-  cell([{ ci_verdict_sha256: "ef38" }])]));
+  cell([{ ci_verdict_sha256: "ef38" }]), status({}),
+  status({ ci_status: "blocked", verdict: "BLOCKED" }),
+  status({ stale: true }), status({ ci_status: "read_failed", verdict: "ACCEPT" })]));
 """
 
 
@@ -254,9 +267,17 @@ def test_ci_run_cell_claims_a_local_verdict_only_when_one_is_recorded():
     app_js = store.ROOT / "feedback_loop" / "web" / "app.js"
     out = subprocess.run(["node", "-e", CI_CELL_JS, str(app_js)], capture_output=True,
                          text=True, check=True).stdout  # fmt: skip
-    none, no_verdict, local = json.loads(out)
+    none, no_verdict, local, accepted, blocked, stale, read_failed = json.loads(out)
     assert none == no_verdict == "unavailable: no GitHub workflow run recorded"
     assert local.endswith("The CI verdict above was run locally")
+    assert accepted[0] == "accepted" and "CI passed" in accepted[1] and "CI passed" in accepted[2]
+    assert blocked[0] == "blocked" and "CI blocked" in blocked[1] and "CI blocked" in blocked[2]
+    assert stale[0] == read_failed[0] == "unknown"
+    assert "CI result needs rechecking" in stale[1] and "CI result needs rechecking" in stale[2]
+    assert (
+        "Could not refresh CI status" in read_failed[1]
+        and "Could not refresh CI status" in read_failed[2]
+    )
 
 
 def test_recorded_ci_result_is_sealed_scoped_and_does_not_rewrite_history(db, tmp_path):

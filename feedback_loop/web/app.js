@@ -188,10 +188,17 @@ function ciRuns(list) {
 
 // Current CI comes from the persisted, incident-bound observation. A prior ACCEPT does
 // not become current success when GitHub could not be read or the candidate changed.
+function currentCIClassification(ci) {
+  if (ci.ci_status === "accepted" && ci.verdict === "ACCEPT" && !ci.stale) return "accepted";
+  if (ci.ci_status === "blocked" && ci.verdict === "BLOCKED" && !ci.stale) return "blocked";
+  return "unknown";
+}
+
 function currentFixStatus(ci) {
-  const accepted = ci.ci_status === "accepted" && ci.verdict === "ACCEPT" && !ci.stale;
+  const classification = currentCIClassification(ci);
+  const accepted = classification === "accepted";
+  const blocked = classification === "blocked";
   // A sealed CI BLOCKED bound to this run and candidate. Never green, never "not verified".
-  const blocked = ci.ci_status === "blocked" && ci.verdict === "BLOCKED" && !ci.stale;
   let label = { stale: "CI result needs rechecking", unverified: "CI result not verified",
     read_failed: "Could not refresh CI status", blocked: "CI blocked · fix not accepted" }[
     ci.stale ? "stale" : ci.ci_status] || "CI status unavailable";
@@ -229,9 +236,10 @@ function incidentFixStatus(incident) {
 
 function currentCI(ci, repairStatus) {
   if (!ci) return null;
-  const accepted = ci.ci_status === "accepted" && ci.verdict === "ACCEPT" && !ci.stale;
+  const classification = currentCIClassification(ci);
+  const accepted = classification === "accepted";
+  const blocked = classification === "blocked";
   // A sealed CI BLOCKED bound to this run and candidate. Never green, never "not verified".
-  const blocked = ci.ci_status === "blocked" && ci.verdict === "BLOCKED" && !ci.stale;
   const prState = ci.pr_state === "merged" ? "Merged"
     : ci.pr_state === "closed" ? "Closed"
     : ci.pr_state === "open" ? (ci.is_draft ? "Open draft" : "Open") : "State not verified";
