@@ -257,6 +257,15 @@ def record_sha256(turn) -> str:
     return hashlib.sha256(turn["record"].encode()).hexdigest()
 
 
+def monitor_fingerprint(key) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def _occurrence_key(eid, occ) -> str:
+    parts = (eid, occ["cause_key"], occ["tool"], occ["entity"] or "", occ["field"], occ["rule"])
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()
+
+
 def finish_evaluation(
     conn, job, turn, evaluation: dict, critical: list[dict], email, job_status="succeeded"
 ) -> list:  # job_status None leaves the job as it is
@@ -300,8 +309,7 @@ def _occurrence(conn, eid, turn, occ, email, family) -> list:
     """One retained occurrence per (event, cause, tool, entity, field, rule). The cause owns
     one incident and one investigation job. Every new occurrence raises the revision and
     queues its own email, so nothing is coalesced. A replay of the same key adds nothing."""
-    parts = (eid, occ["cause_key"], occ["tool"], occ["entity"] or "", occ["field"], occ["rule"])
-    key = hashlib.sha256("|".join(parts).encode()).hexdigest()
+    key = _occurrence_key(eid, occ)
     if conn.execute("SELECT 1 FROM occurrences WHERE occurrence_key=?", (key,)).fetchone():
         return []
     fp = hashlib.sha256(occ["cause_key"].encode()).hexdigest()
@@ -358,7 +366,7 @@ def monitor_alert(conn, *, key, rule, rule_version, severity, subject, body):
     from feedback_loop import privacy
 
     clean = privacy.sanitise_payload({"subject": subject, "body": body})
-    fp = hashlib.sha256(key.encode()).hexdigest()
+    fp = monitor_fingerprint(key)
     with tx(conn):
         if conn.execute("SELECT 1 FROM incidents WHERE fingerprint=? AND status='open'",
                         (fp,)).fetchone():  # fmt: skip
@@ -395,8 +403,7 @@ def link_occurrences(conn, incident_id: str, turn, occurrences: list[dict]) -> i
                             (incident_id,)).fetchone()[0]  # fmt: skip
     added = 0
     for occ in occurrences:
-        parts = (eid, occ["cause_key"], occ["tool"], occ["entity"] or "", occ["field"], occ["rule"])
-        key = hashlib.sha256("|".join(parts).encode()).hexdigest()
+        key = _occurrence_key(eid, occ)
         added += conn.execute(
             "INSERT OR IGNORE INTO occurrences VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (key, eid, incident_id, occ["cause_key"], turn["turn_id"], turn["trace_id"],
@@ -408,7 +415,7 @@ def link_occurrences(conn, incident_id: str, turn, occurrences: list[dict]) -> i
 
 def monitor_recovered(conn, key) -> bool:
     """Close the open incident of monitor episode `key`, so a later trigger is a new one."""
-    fp = hashlib.sha256(key.encode()).hexdigest()
+    fp = monitor_fingerprint(key)
     with tx(conn):
         cur = conn.execute("UPDATE incidents SET status='recovered', updated_at=? WHERE"
                            " fingerprint=? AND status='open'", (now(), fp))  # fmt: skip

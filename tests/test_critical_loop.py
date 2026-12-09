@@ -263,6 +263,16 @@ def test_occurrence_and_cause_keys(tmp_path, turns, incidents, occurrences, inve
     assert _one(conn, "SELECT count(DISTINCT turn_id) FROM evaluations") == len(turns)
 
 
+def test_link_occurrences_reuses_finish_evaluation_key(tmp_path):
+    conn = store.connect(tmp_path / "db.sqlite3")
+    job, turn, _ = _turn(conn, 0)
+    occurrence = worker.critical_occurrences(turn, _fail(HOTEL_A))[0]
+    evaluation = worker.evaluation_record(_fail(HOTEL_A), None, "")
+    [(incident_id, _)] = store.finish_evaluation(conn, job, turn, evaluation, [occurrence], EMAIL)
+    assert store.link_occurrences(conn, incident_id, turn, [occurrence]) == 0
+    assert _one(conn, "SELECT count(*) FROM occurrences") == 1
+
+
 def test_expired_lease_is_bounded_and_terminal(tmp_path):
     conn = store.connect(tmp_path / "db.sqlite3")
     _turn(conn, 0)  # claimed once, then the worker dies holding the lease

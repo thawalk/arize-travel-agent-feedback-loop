@@ -17,7 +17,6 @@ allowlisted synthetic plumbing check on a separate database, not evidence of age
 """
 
 import datetime as dt
-import hashlib
 import json
 import math
 import os
@@ -167,7 +166,7 @@ def _key(watch: Watch, control: bool) -> str:
 
 
 def _open_incident(conn, key: str):
-    fp = hashlib.sha256(key.encode()).hexdigest()  # store.monitor_alert fingerprint rule
+    fp = store.monitor_fingerprint(key)
     return conn.execute("SELECT incident_id FROM incidents WHERE fingerprint=? AND"
                         " status='open'", (fp,)).fetchone()  # fmt: skip
 
