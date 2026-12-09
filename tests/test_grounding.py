@@ -732,3 +732,27 @@ def test_completion_only_for_uncovered_amount_alone():
     client = SeqClient(json.dumps(initial))
     out = g.Extractor(client)(reply, CASES["G4"]["turns"][:1], [])
     assert (client.calls, out.status, out.completion) == (1, "invalid", None)
+
+
+def test_month_before_numbered_list_is_not_a_date():
+    reply = (
+        "No flights from Denver to Miami on August 14, 2026.\n"
+        "2. I can search other days in mid-August\n"
+        "3. **Alternative airports** - Consider nearby airports."
+    )
+    no_data = "No flights from Denver to Miami on August 14, 2026."
+    data = {"claims": [], "combined_totals": [], "price_differences": [],
+            "no_availability_statement": {"quote": no_data},
+            "clarifying_question": None}  # fmt: skip
+    assert g.validate_extraction(data, reply) == []
+    assert [reply[a:b] for a, b, *_ in g.dates(reply)] == ["August 14, 2026"]
+
+
+@pytest.mark.parametrize("date", ["August 3, 2026", "August\n3, 2026", "3 August 2026"])
+def test_real_named_dates_still_require_extraction_coverage(date):
+    reply = f"No flights found. Try {date}."
+    data = {"claims": [], "combined_totals": [], "price_differences": [],
+            "no_availability_statement": {"quote": "No flights found."},
+            "clarifying_question": None}  # fmt: skip
+    assert g.validate_extraction(data, reply) == ["uncovered_date"]
+    assert g.dates(reply)[0][2:] == ({(8, 3)}, 2026)

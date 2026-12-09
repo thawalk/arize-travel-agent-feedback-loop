@@ -91,21 +91,21 @@
       "eligible": "parsed, and re-validation errors are exactly [uncovered_amount]"
     },
     "files": {
-      "feedback_loop/grounding.py": "70b989ebf5d489da7a32c22c0bf3e0a5470a974be5eebf038c5a4ad972c4b74a",
+      "feedback_loop/grounding.py": "30ff8d3bf3d62cd4f9cf0cdd08902dcba7d5160f4404a13729b423824974c050",
       "feedback_loop/oracle.py": "e1bee5cf9df0495a056726ca1e58563dee3c88d447d0e08b50fd7e3378c76c15",
       "feedback_loop/privacy.py": "b12c3eec96c6e1632d09d0a5bdba103c1e9ea472ec1b3534a6e52e93e8c8e187",
       "data/hotels.json": "466f336778b37e40b74008da911f6e41246b246d8340fed8a3c8240f5d8d0dea",
       "data/flights.json": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b",
       "evals/v1_cases.json": "077bd608befb4ba12e9e8c2e98371fef62f9d4a2052e47664f5287cd4d632249"
     },
-    "contract_sha256": "89e91d92c66433d2fbd87f3a32624501a38934b010748de1fe40ebe28dc0da6d"
+    "contract_sha256": "1c88c984c369e1c5ef4d86f34efd2630c2be18b8af6ebcc19b5becfe95fb28f0"
   },
-  "eval_name": "price_availability_v1_89e91d92c664",
-  "created_at": "2026-12-07T23:16:02.147+00:00",
-  "source_commit": "dd56ae31dc438185767bd1dea4f8f0b0a7680db5",
+  "eval_name": "price_availability_v1_1c88c984c369",
+  "created_at": "2026-12-09T07:15:42.362+00:00",
+  "source_commit": "b51d1347026ee907a4ff2e483edb81b56838a3e8",
   "grading_source": {
     "kind": "working_tree_snapshot.v1",
-    "base_commit": "dd56ae31dc438185767bd1dea4f8f0b0a7680db5",
+    "base_commit": "b51d1347026ee907a4ff2e483edb81b56838a3e8",
     "dirty": true,
     "changed_paths": [
       "feedback_loop/grounding.py",
@@ -113,16 +113,16 @@
     ],
     "patch_from_base": {
       "format": "git diff --binary --full-index HEAD",
-      "sha256": "e7050043a70d426e611af356695bef685025bac3ee69b2375c84fdab885e12d6"
+      "sha256": "c48006fe8a52d2241496af2aa251c81229b2d1eff4aaa248e3bdd7e092b06351"
     },
     "files_sha256": {
       "data/flights.json": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b",
       "data/hotels.json": "466f336778b37e40b74008da911f6e41246b246d8340fed8a3c8240f5d8d0dea",
       "evals/v1_cases.json": "077bd608befb4ba12e9e8c2e98371fef62f9d4a2052e47664f5287cd4d632249",
       "feedback_loop/__init__.py": "f4194c400a33282f3bb873227b2b43adda927eef499120f0e04f99a5124d6234",
-      "feedback_loop/ax_evals.py": "cb8bb2849dd72af6b4f46927fa34cf8ed8f29dc39d652de90dbe9bab4d053a64",
-      "feedback_loop/candidate_grade.py": "1822a66bce7af53f9a15330b5ef9ed963c36729db8262280ee9821ee896b9a12",
-      "feedback_loop/grounding.py": "70b989ebf5d489da7a32c22c0bf3e0a5470a974be5eebf038c5a4ad972c4b74a",
+      "feedback_loop/ax_evals.py": "9d8a5706ffe650bcca2692b0d434e52364be6b5b262cf54c24dc0185d83be7df",
+      "feedback_loop/candidate_grade.py": "f4217389df24abde120753eaff119263008eef82ada2657b245a411fc230f8c8",
+      "feedback_loop/grounding.py": "30ff8d3bf3d62cd4f9cf0cdd08902dcba7d5160f4404a13729b423824974c050",
       "feedback_loop/oracle.py": "e1bee5cf9df0495a056726ca1e58563dee3c88d447d0e08b50fd7e3378c76c15",
       "feedback_loop/privacy.py": "b12c3eec96c6e1632d09d0a5bdba103c1e9ea472ec1b3534a6e52e93e8c8e187",
       "feedback_loop/records.py": "659c25e8b96cf64fff473a83899b8e8fb4e1b4cef97e2b08981411f7b68fc179",
@@ -132,9 +132,9 @@
       "scripts/v1_baseline.py": "c95fe564be11bf8ed2c5eb453ea919e4a36b09bf6344420b4e3a3f5df99c0ba4",
       "uv.lock": "67c3f5a79327bd860162865cdec322f54390d584df18ce957cead352650f5b59"
     },
-    "contract_sha256": "89e91d92c66433d2fbd87f3a32624501a38934b010748de1fe40ebe28dc0da6d",
-    "snapshot_sha256": "61c3f7f7c80b2773e227e5f214d1b2adbdaa693cb6ed467fb045150b4b96041a",
+    "contract_sha256": "1c88c984c369e1c5ef4d86f34efd2630c2be18b8af6ebcc19b5becfe95fb28f0",
+    "snapshot_sha256": "c7c430b41a1344a91b1f69eb0b9d636c82cbdeccba6b5c42629dc51fa8a1cfde",
     "note": "source_commit is the checkout's git HEAD. The graded code is that commit plus patch_from_base (dirty=true), not HEAD alone. Sampling provenance stays in source.extractions."
   },
-  "grade_sha256": "9a9da9c758dc91150a98c4aef7b47f4fb06f28bac33f2cbc661f60d89bb5a301"
+  "grade_sha256": "68e032036c50a7e8f89f06219d9a7da8d8163b68d773d67b3c57d7cd3761aa10"
 }

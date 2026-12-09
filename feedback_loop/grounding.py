@@ -195,6 +195,12 @@ def dates(text: str) -> list[tuple]:
     for rx in _DATES:
         for m in rx.finditer(text):
             g = m.groupdict()
+            # A new numbered list item after a month is not its day. Keep wrapped
+            # dates such as "August\n3, 2026", which have no list marker.
+            if g.get("mon") and m.start("mon") < m.start("d"):
+                gap = text[m.end("mon") : m.start("d")]
+                if "\n" in gap and re.match(r"\d{1,2}[.)][ \t]+", text[m.start("d") :]):
+                    continue
             month = int(g["m"]) if g.get("m") else _MONTH_NAMES.index(g["mon"][:3].lower()) + 1
             days = {(month, int(g["d"]))} | ({(month, int(g["d2"]))} if g.get("d2") else set())
             found.append((m.start(), m.end(), days, int(g["y"]) if g.get("y") else None))
