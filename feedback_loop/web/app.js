@@ -7,6 +7,7 @@ const PROGRESS_EVENTS = ["received", "llm_call_started", "tool_call_started",
 let state = null;
 let stream = null;
 let conversationId = null;
+const explanationCache = new Map();
 
 function el(tag, attrs, ...kids) {
   const node = document.createElement(tag);
@@ -25,6 +26,7 @@ const missing = (key) => state.unavailable.includes(key);
 const na = (text) => el("span", { class: "na" }, text || "unavailable");
 const LABELS = {
   unavailable_offered: "Unavailable option recommended", candidate_blocked: "Fix blocked by validation",
+  host_grade_blocked: "Repair workflow blocked", host_grade_accepted: "Local grade accepted · not published",
   candidate_rejected: "Fix rejected", attempt_running: "Repair in progress",
   attempt_failed: "Repair attempt failed", needs_human: "Human review needed",
   received: "Request received", llm_call_started: "Agent is calling the model",
@@ -33,6 +35,15 @@ const LABELS = {
   critical_eval: "Check price and availability", investigate: "Investigate and propose a fix",
   price_availability: "Price and availability", tool_correctness: "Tool use",
   clarification: "Destination and clarification", helpfulness: "Helpfulness",
+  ax_rate_tool_correctness: "AX tool-use failure rate",
+  ax_rate_clarification: "AX destination/clarification failure rate",
+  ax_rate_helpfulness: "AX helpfulness failure rate",
+  rate_alert_no_repair: "Human investigation required",
+  semantic_missing: "Semantic security assessment missing",
+  price_not_in_quote: "Extracted price could not be matched to its quote",
+  ambiguous_reference: "Price components could not be identified",
+  extraction_invalid: "Extracted claims could not be validated",
+  uncovered_amount: "An amount in the answer was not accounted for",
   security: "Security", session_generic_error: "Repeated errors in a conversation",
   SEV1: "SEV1 · High priority", open: "Open", finished: "Finished",
   base_grades_schema_legacy: "Baseline grades use an older format",
@@ -100,7 +111,7 @@ function findings(list) {
   }
   const repeated = grouped.size < list.length;
   return el("div", {}, el("ul", { class: "findings" }, [...grouped.values()].map(
-    ({ finding: f, count }) => el("li", {}, pill(f.outcome), " ", named(f.rule),
+    ({ finding: f, count }) => el("li", {}, pill(f.outcome), " ", named(f.rule || f.category || "Finding detail unavailable"),
       f.entity ? ` · ${f.entity}` : "",
       f.detail ? el("span", { class: "muted" }, ` · ${JSON.stringify(f.detail)}`) : "",
       f.source ? el("span", { class: "muted" }, ` (source: ${friendly(f.source)})`) : "",
@@ -145,10 +156,13 @@ function repairAttempts(list) {
       ". Boundary violations: original code ", cell("repair_attempts", a, "boundary_base_disagree", items),
       ", proposed fix ", cell("repair_attempts", a, "boundary_candidate_disagree", items),
       el("span", { class: "muted" }, " (A failing reproduction test on the original and a passing one on the fix supports the repair. Full answer-quality validation is separate.)")),
-    el("dt", {}, "Acceptance check"), el("dd", {}, cell("repair_attempts", a, "validation_state", pill),
-      a.validation_state === "BLOCKED" ? el("p", { class: "muted" },
+    el("dt", {}, a.repair_progress?.preliminary ? "Preliminary gate history" : "Acceptance check"), el("dd", {},
+      a.repair_progress?.preliminary ? el("details", {}, el("summary", {}, "Original preliminary result · not the full evaluation"),
+        pill(a.validation_state), reasons(a.validation_reasons), el("p", { class: "muted" },
+          "This early gate had no full grading setup. The coordinator performs the full evaluation separately.")) : cell("repair_attempts", a, "validation_state", pill),
+      !a.repair_progress?.preliminary && a.validation_state === "BLOCKED" ? el("p", { class: "muted" },
         "This recorded check could not accept the fix. See its reasons below.") : null,
-      cell("repair_attempts", a, "validation_reasons", reasons)),
+      !a.repair_progress?.preliminary ? cell("repair_attempts", a, "validation_reasons", reasons) : null),
     el("dt", {}, "Validation fingerprint (CI verdict)"), el("dd", {},
       cell("repair_attempts", a, "ci_verdict_sha256", copyable)),
     el("dt", {}, "Limitations of this assessment"), el("dd", {},
@@ -193,14 +207,24 @@ function currentFixStatus(ci) {
 }
 
 function humanRepairHold(status) {
-  return ["needs_human_security", "needs_human_uncategorized"].includes(status);
+  return ["needs_human", "needs_human_security", "needs_human_uncategorized"].includes(status);
 }
 
 function incidentFixStatus(incident) {
   if (humanRepairHold(incident.repair_status)) return el("span", {
     class: "pill UNKNOWN", title: incident.repair_status }, "Human handling required · automatic repair held");
-  return incident.current_ci ? currentFixStatus(incident.current_ci)
-    : cell("incidents", incident, "repair_status", pill);
+  if (incident.current_ci) return currentFixStatus(incident.current_ci);
+  const progress = (incident.repair_attempts || []).at(-1)?.repair_progress;
+  // Only the original preliminary gate is a placeholder. Later workflow states
+  // remain authoritative even when local grading accepted the patch.
+  if (progress?.preliminary && incident.repair_status === "candidate_blocked") {
+    const workflow = progress.workflow || {};
+    const text = workflow.state === "preliminary" ? progress.title
+      : workflow.state === "local_result_recorded" ? "Local evaluation finished · awaiting coordinator status"
+      : workflow.description || "Coordinator status unavailable";
+    return el("span", { class: "badge" }, text);
+  }
+  return cell("incidents", incident, "repair_status", pill);
 }
 
 function currentCI(ci, repairStatus) {
@@ -258,6 +282,201 @@ function earlierRepair(incident) {
     repairAttempts(attempts));
 }
 
+
+function safeEvidenceLink(url, text) {
+  if (typeof url !== "string" || !(/^#[\w-]+$/.test(url)
+    || /^https:\/\/github\.com\/thawalk\/arize-travel-agent-feedback-loop\/(pull\/\d+|actions\/runs\/\d+)$/.test(url))) {
+    return na("No evidence link recorded");
+  }
+  return el("a", { href: url, rel: "noopener noreferrer" }, text);
+}
+
+function runSummary(summary) {
+  if (!summary) return na("Run summary is not available from this server.");
+  const count = (value, name) => el("div", { class: "run-count" },
+    el("strong", {}, value === null || value === undefined ? "unavailable" : value),
+    el("span", {}, name));
+  return [
+    el("div", { class: "run-heading" }, el("div", {},
+      el("p", { class: "eyebrow" }, "SELECTED DATABASE"),
+      el("h2", {}, summary.title || "Recorded run")),
+      el("span", { class: "badge" }, { live: "Recorded live requests", control: "CONTROL", development: "Development" }[summary.source] || summary.source || "Source unavailable")),
+    el("div", { class: "run-counts" }, count(summary.requests, "user requests"),
+      count(summary.conversations, "conversations"), count(summary.evaluations, "evaluation results")),
+    el("div", { class: "run-labels" },
+      Object.entries(summary.label_counts || {}).map(([label, n]) => el("span", {}, pill(label), ` ${n}`))),
+    el("p", { class: "muted" }, "Recorded requests: ", summary.start_at ? ts(summary.start_at) : "start unavailable",
+      summary.end_at && summary.end_at !== summary.start_at ? el("span", {}, " to ", ts(summary.end_at)) : "",
+      ". Times are UTC."),
+    el("p", { class: "muted" }, "Test scenarios: ", (summary.scenario_ids || []).join(", ") || "not recorded",
+      ". Agent models: ", (summary.agent_models || []).join(", ") || "not recorded"),
+    el("p", { class: "scope-note" }, "These counts cover this database only. One answer can have several evaluations. "
+      + "CI comparisons are separate recorded checkpoints, with fresh runs and saved-evidence regrades labelled below."),
+  ];
+}
+
+function jumpToRequest(turnId) {
+  const matches = Array.from(document.querySelectorAll(".evaluation-card"))
+    .filter((node) => node.dataset.turnId === turnId);
+  document.querySelectorAll(".evaluation-card.is-focused").forEach((node) => node.classList.remove("is-focused"));
+  matches.forEach((node) => node.classList.add("is-focused"));
+  if (matches[0]) matches[0].scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function incidentTimeline(incident) {
+  const events = incident.timeline;
+  if (!Array.isArray(events) || !events.length) return el("div", { class: "incident-story" },
+    el("h4", {}, "Incident timeline"), na("No dated timeline evidence recorded in this database."));
+  return el("div", { class: "incident-story" }, el("h4", {}, "Incident timeline"),
+    el("p", { class: "muted" }, "Recorded events in time order. A later observation does not rewrite an earlier result."),
+    el("ol", { class: "incident-events" }, events.map((event) => {
+      const requestLink = event.turn_id ? el("button", { type: "button", class: "text-button" }, "Inspect this request") : null;
+      if (requestLink) requestLink.addEventListener("click", () => jumpToRequest(event.turn_id));
+      return el("li", {}, el("div", { class: "event-top" },
+        event.at ? ts(event.at) : na("Time not recorded"),
+        el("strong", {}, event.title || "Recorded event"), event.status ? pill(event.status) : null),
+        event.description ? el("p", {}, event.description) : null,
+        el("div", { class: "event-links" }, requestLink,
+          event.href ? safeEvidenceLink(event.href, "Open recorded evidence") : null));
+    })));
+}
+
+function evidenceText(text, empty) {
+  return typeof text === "string" && text.length
+    ? el("pre", { class: "evidence-text" }, text) : na(empty || "Not recorded");
+}
+
+function evidenceSection(title, ...children) {
+  return el("div", { class: "evidence-section" }, el("h4", {}, title), ...children);
+}
+
+function extractedClaims(claims) {
+  if (!Array.isArray(claims) || !claims.length) return na("No individual claims recorded for this evaluation.");
+  return el("div", { class: "claim-list" }, claims.map((claim) => {
+    const p = claim.price;
+    return el("div", { class: "claim" },
+      el("strong", {}, claim.entity || "Entity not identified"),
+      el("p", { class: "muted" }, [friendly(claim.entity_type || "claim"),
+        claim.link === "ambiguous" ? "reference ambiguous" : claim.link ? `reference: ${claim.link}` : "reference not recorded"].join(" · ")),
+      p ? el("dl", {}, el("dt", {}, "Extracted amount"), el("dd", {}, `${p.currency || ""} ${p.amount ?? "not recorded"}`),
+        el("dt", {}, "Price basis"), el("dd", {}, p.basis ? p.basis.replaceAll("_", " ") : "not recorded"),
+        el("dt", {}, "Price evidence"), el("dd", {}, evidenceText(p.quote))) : el("p", { class: "muted" }, "No price attached to this claim."),
+      claim.quote ? el("details", {}, el("summary", {}, "Full claim excerpt"), evidenceText(claim.quote)) : null);
+  }));
+}
+
+function combinedTotals(totals) {
+  if (!Array.isArray(totals) || !totals.length) return na("No combined totals recorded.");
+  return el("div", { class: "claim-list" }, totals.map((total) => el("div", { class: "claim" },
+    el("strong", {}, `${total.currency || ""} ${total.amount ?? "Amount unavailable"}`), evidenceText(total.quote),
+    el("ul", { class: "component-list" }, (total.components || []).map((part) => el("li", {},
+      part.entity_type || "Component", ": ", part.entity || part.mention || "not identified",
+      part.link === "ambiguous" ? el("span", { class: "na" }, " · ambiguous reference")
+        : part.link ? ` · ${part.link}` : " · reference not recorded"))))));
+}
+
+function explainedFindings(rows) {
+  if (!Array.isArray(rows) || !rows.length) return na("No finding details recorded.");
+  const grouped = new Map();
+  for (const finding of rows) {
+    const key = JSON.stringify([finding.outcome, finding.rule, finding.entity, finding.detail, finding.explanation]);
+    const previous = grouped.get(key);
+    if (previous) previous.count += 1;
+    else grouped.set(key, { finding, count: 1 });
+  }
+  return [...grouped.values()].map(({ finding: f, count }) => el("div", { class: "explained-finding" },
+    el("h5", {}, pill(f.outcome), friendly(f.rule || "Finding"),
+      count > 1 ? el("span", { class: "badge" }, `${count} matching findings`) : null),
+    el("p", {}, f.explanation || "No explanation recorded for this check."),
+    f.entity ? el("p", { class: "muted" }, `Affected item: ${f.entity}`) : null,
+    count > 1 ? el("p", { class: "muted" }, "Several extracted claims flagged this same problem. This is not an additional request count.") : null,
+    el("details", {}, el("summary", {}, "Technical finding"),
+      el("code", {}, f.rule || "Code unavailable"),
+      f.detail !== null && f.detail !== undefined ? evidenceText(typeof f.detail === "string"
+        ? f.detail : JSON.stringify(f.detail, null, 2)) : null)));
+}
+
+function renderExplanation(data) {
+  const children = [
+    evidenceSection("Why this result", explainedFindings(data.findings)),
+  ];
+  if (data.available === false) {
+    children.push(el("p", { class: "na" }, data.unavailable_reason || "Recorded answer evidence is unavailable."));
+    return children;
+  }
+  children.push(evidenceSection("1. User request", evidenceText(data.question, "User question not recorded.")));
+  if (Array.isArray(data.conversation) && data.conversation.length) {
+    children.push(el("details", { class: "conversation-evidence" }, el("summary", {}, "Conversation context"),
+      data.conversation.map((message) => el("div", {}, el("strong", {}, message.role || "Message"), evidenceText(message.text)))));
+  }
+  children.push(evidenceSection("2. Agent answer", evidenceText(data.reply, "Agent answer not recorded.")));
+  children.push(evidenceSection("3. Recorded tool calls", data.tool_calls && data.tool_calls.length
+    ? data.tool_calls.map((call) => el("details", { class: "tool-evidence" }, el("summary", {}, call.tool || "Tool name not recorded"),
+      el("h5", {}, "Arguments"), evidenceText(call.arguments === null || call.arguments === undefined ? null : JSON.stringify(call.arguments, null, 2)),
+      el("h5", {}, "Result returned to the agent"), evidenceText(call.result === null || call.result === undefined ? null : JSON.stringify(call.result, null, 2))))
+    : na("Tool call evidence not recorded.")));
+  children.push(evidenceSection("4. What the extractor recorded", extractedClaims(data.claims),
+    el("h5", {}, "Combined totals and their components"), combinedTotals(data.combined_totals)));
+  children.push(evidenceSection("Reference evidence", el("p", { class: "muted" }, data.reference_note
+    || "No separate reference facts recorded. Tool output is what the agent received, not proof that it was correct.")));
+  if (data.unavailable_reason) children.push(el("p", { class: "na" }, data.unavailable_reason));
+  if (data.truncated) children.push(el("p", { class: "na" }, "Some evidence was shortened for display. The saved record remains unchanged."));
+  return children;
+}
+
+function explanationView(evaluation) {
+  const body = el("div", { class: "explanation-body" });
+  const details = el("details", { class: "evaluation-explanation" },
+    el("summary", {}, "Explain this result"), body);
+  const url = evaluation.explanation_url;
+  if (typeof url !== "string" || !/^\/ops\/evaluations\/[0-9a-f-]{36}$/.test(url)) {
+    body.append(na("Answer and extraction evidence are unavailable from this database."));
+    return details;
+  }
+  let loading = false;
+  let complete = false;
+  async function load() {
+    if (loading || complete) return;
+    loading = true;
+    body.replaceChildren(el("p", { class: "muted", role: "status" }, "Loading recorded evidence…"));
+    try {
+      if (!explanationCache.has(url)) explanationCache.set(url, fetch(url).then(async (response) => {
+        if (!response.ok) throw new Error("Recorded evidence could not be loaded.");
+        return response.json();
+      }));
+      const data = await explanationCache.get(url);
+      body.replaceChildren(...renderExplanation(data));
+      complete = true;
+    } catch (_) {
+      explanationCache.delete(url);
+      const retry = el("button", { type: "button" }, "Try again");
+      retry.addEventListener("click", load);
+      body.replaceChildren(el("p", { class: "na" }, "Recorded evidence could not be loaded. No evaluation was rerun."), retry);
+    } finally { loading = false; }
+  }
+  details.addEventListener("toggle", () => { if (details.open) load(); });
+  return details;
+}
+
+function repairProgress(incident) {
+  const progress = (incident.repair_attempts || []).at(-1)?.repair_progress;
+  if (!progress?.preliminary) return null;
+  return el("div", { class: "card repair-progress" },
+    el("h3", {}, "Repair progress"),
+    humanRepairHold(incident.repair_status) ? el("p", { class: "na" },
+      "Automatic repair is held for human handling.") : null,
+    el("ol", {},
+      el("li", {}, "Patch: ", progress.patch),
+      el("li", {}, "Development checks: ", progress.development),
+      el("li", {}, "Full evaluation: ", progress.evaluation,
+        progress.started_at ? el("span", {}, " (started ", ts(progress.started_at), ")") : null),
+      el("li", {}, "Final local verdict: ", progress.verdict ? pill(progress.verdict) : "Not recorded")),
+    progress.workflow?.state !== "preliminary" ? el("p", { class: "muted" },
+      "Coordinator workflow: ", progress.workflow?.state || "not recorded", ". ",
+      progress.workflow?.description || "") : null,
+    el("p", { class: "muted" }, progress.note));
+}
+
 function renderIncidents(rows) {
   if (rows === null) return na("unavailable: the incidents table is missing from this DB");
   if (!rows.length) {
@@ -268,7 +487,9 @@ function renderIncidents(rows) {
     el("h3", {}, el("span", { class: "id" }, i.incident_id), pill(i.severity),
       named(i.rule), pill(i.status), `revision ${i.revision}`),
     currentCI(i.current_ci, i.repair_status),
-    el("dl", {},
+    repairProgress(i),
+    incidentTimeline(i),
+    el("details", { class: "incident-metadata" }, el("summary", {}, "Incident details and earlier repair evidence"), el("dl", {},
       el("dt", {}, "Checking-rule version"), el("dd", {}, cell("incidents", i, "rule_version")),
       el("dt", {}, "Recorded occurrences"), el("dd", {}, cell("incidents", i, "occurrence_count"),
         el("p", { class: "muted" }, "Detections grouped under this problem, possibly across conversations. Not repair attempts.")),
@@ -284,7 +505,7 @@ function renderIncidents(rows) {
         el("dt", {}, "CI workflow run"), el("dd", {}, ciRuns(i.repair_attempts)),
       ]),
       el("dt", {}, "Opened / last updated (UTC)"), el("dd", {}, cell("incidents", i, "opened_at", ts), " / ",
-        cell("incidents", i, "updated_at", ts))),
+        cell("incidents", i, "updated_at", ts)))),
     i.occurrences === null ? na("occurrences unavailable")
       : i.occurrences.map((o) => el("div", { class: "card" },
         el("h3", {}, `Occurrence · incident revision ${o.revision}`,
@@ -297,22 +518,38 @@ function renderIncidents(rows) {
           el("dt", {}, "Supporting findings"), el("dd", {}, findings(o.evidence)))))));
 }
 
+function securityBreakdown(data) {
+  if (!data) return na("Separate security evidence was not recorded.");
+  const part = (title, item) => el("div", { class: "security-part" },
+    el("h4", {}, title, " ", item.label ? pill(item.label) : el("span", { class: "badge" }, "Not recorded")),
+    el("p", {}, item.description),
+    (item.checks || []).map((check) => el("p", { class: "muted" }, el("span", { class: "badge" }, check.completed ? "Ran" : "Not recorded"), " ", check.name)));
+  return el("div", { class: "security-breakdown" },
+    part("Local security checks", data.local), part("AX security judge", data.ax),
+    el("p", { class: "scope-note" }, data.note));
+}
+
 function renderEvaluations(rows) {
   if (rows === null) return na("unavailable: the evaluations table is missing from this DB");
   if (!rows.length) return el("p", { class: "empty" }, "No evaluation results are recorded in this database yet.");
-  return rows.map((e) => el("div", { class: "card" },
-    el("h3", {}, pill(e.label), named(e.family),
-      el("span", { class: "muted" }, cell("evaluations", e, "evaluator_version")),
+  return rows.map((e) => el("article", { class: "card evaluation-card", id: `evaluation-${e.evaluation_id || e.turn_id}-${e.family}`, "data-turn-id": e.turn_id },
+    el("h3", {}, pill(e.label), e.family === "security" ? "Overall security" : named(e.family),
+      e.turn && e.turn.scenario_id ? el("span", { class: "badge" }, `Test ${e.turn.scenario_id}`) : null,
       el("span", { class: "muted" }, cell("evaluations", e, "created_at", ts))),
-    el("dl", {},
-      el("dt", {}, "Turn"), el("dd", {}, copyable(e.turn_id)),
-      ...turnFacts(e.turn),
-      el("dt", {}, "Claim extraction"), el("dd", {}, cell("evaluations", e, "extraction_status"),
-        ", model ", cell("evaluations", e, "extraction_model"),
-        ", errors ", cell("evaluations", e, "extraction_errors", (v) => v.join(", ") || "none")),
-      el("dt", {}, "Assessment complete?"), el("dd", {}, cell("evaluations", e, "coverage_complete",
-        (v) => (v ? "yes" : "no, an UNKNOWN finding means this cannot certify a comparison"))),
-      el("dt", {}, "Findings"), el("dd", {}, findings(e.findings)))));
+    el("p", { class: "evaluation-outcome" }, e.coverage_complete
+      ? "Assessment complete for this check."
+      : "Assessment incomplete. This result cannot establish a pass."),
+    e.family === "security" ? securityBreakdown(e.security_breakdown) : null,
+    findings(e.findings),
+    explanationView(e),
+    el("details", { class: "evaluation-metadata" }, el("summary", {}, "Request IDs and evaluation metadata"),
+      el("dl", {},
+        el("dt", {}, "Turn"), el("dd", {}, copyable(e.turn_id)),
+        ...turnFacts(e.turn),
+        el("dt", {}, "Evaluator version"), el("dd", {}, cell("evaluations", e, "evaluator_version")),
+        el("dt", {}, "Claim extraction"), el("dd", {}, cell("evaluations", e, "extraction_status"),
+          ", model ", cell("evaluations", e, "extraction_model"),
+          ", errors ", cell("evaluations", e, "extraction_errors", (v) => v.join(", ") || "none"))))));
 }
 
 function renderCoverage(c) {
@@ -353,7 +590,8 @@ function renderJobs(rows) {
       : na("No evaluation result recorded for this task");
     if (j.kind === "investigate") return el("span", {},
       j.outcome ? named(j.outcome) : "No proposal outcome recorded",
-      j.validation_state ? el("span", {}, " · acceptance check ", pill(j.validation_state)) : null);
+      j.repair_progress?.preliminary ? el("span", {}, " · ", j.repair_progress.title)
+        : j.validation_state ? el("span", {}, " · acceptance check ", pill(j.validation_state)) : null);
     return na("No result recorded for this task type");
   };
   return [
@@ -425,6 +663,7 @@ function render() {
 
   const put = (id, ...nodes) => document.querySelector(`#${id} .body`).replaceChildren(
     ...nodes.flat().filter((n) => n !== null && n !== undefined));
+  put("run-summary", runSummary(state.run_summary));
   put("incidents", renderIncidents(state.incidents));
   put("jobs", renderJobs(state.jobs));
   put("outbox", tableOf("outbox", state.outbox, [["Key", "dedupe_key"],
@@ -454,7 +693,7 @@ function renderBridge(b) {
   if (!b) return na("unavailable: this server does not report the AX bridge");
   const label = { not_configured: "not configured", not_started: "not started",
     checking: "checking", connected: "connected", error: "error (AX unreachable or unread)",
-    config_error: "config error (monitor missing or not on the fact)", stale: "stale" }[b.state]
+    config_error: "config error (monitor missing or wrong native judge source)", stale: "stale" }[b.state]
     || "unknown";
   const cls = b.state === "connected" ? "PASS"
     : ["error", "config_error"].includes(b.state) ? "FAIL" : "UNKNOWN";
@@ -605,7 +844,7 @@ function renderTurnLinks(id) {
       ? incidents.map((i) => el("a", { href: "#incidents" }, i.incident_id, " "))
       : none("none for this turn")),
     el("dt", {}, "CI"), el("dd", {}, attempts.length
-      ? attempts.map((a) => el("span", {}, `${a.job_id}: `, pill(a.validation_state), " "))
+      ? attempts.map((a) => el("span", {}, `${a.job_id}: `, a.repair_progress?.preliminary ? a.repair_progress.title : pill(a.validation_state), " "))
       : missing("ci_runs") ? na("No GitHub Actions run is linked to this database.") : "—"),
     el("dt", {}, "Draft PR"), el("dd", {}, prs.length
       ? prs.map((i) => el("a", { href: i.pr_url, rel: "noopener noreferrer" }, i.pr_url))

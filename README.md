@@ -344,3 +344,9 @@ Local checks do not establish a GitHub Actions run or an accepted repair PR.
 The hotel last-night convention is a project default, not a confirmed customer ruling.
 
 ![Local workbench showing blocked candidate validation](docs/images/workbench-blocked.png)
+
+## Native AX monitor alerts
+
+The active rate-alert path uses AX native judge labels directly, with local price and security checks kept separate.
+It does not depend on custom-label uploads or the legacy combined-fact ledger.
+See [native monitor alert setup](docs/native-monitor-alerts.md) for the poller, delivery-only worker and workbench status commands.

@@ -5,6 +5,7 @@
                                                     committed before the reply is released,
                                                     /chat/async with in-memory progress
                                                     events, and /ops/ when a label is given
+  worker      --deliver-only [--seconds N]         SMTP delivery only, no paid evaluator
   worker      --extractor opus|stub [--seconds N]  evaluation lane and SMTP lane
               [--repair-lane [--repair-publish]]   plus, only with consent, the host repair
               [--repair-out DIR]                    lane (scripts/repair_coordinator.py)
@@ -20,9 +21,8 @@
                                                     runs, read and persist one bounded tick
                  [--cursor F] [--rate-state S [--control]]   fair cursor, then one 24h
                                                     rate check (rate_monitor, own state DB)
-                 [--alert-mode ax --ax-facts-state L]   AX owns the 3 rates: the rate check
-                                                    reports only, then one bounded export
-                                                    of ready family facts (ax_facts)
+                 [--alert-mode ax]   AX native judges own the 3 rates, local checks
+                                                    report separately, no label uploads
 
 Opt-in scenario context: a loopback `X-Scenario-Id: G16` header names the case whose frozen
 request and fixture truth grade the turn. The /chat request and reply bodies are unchanged.
@@ -36,6 +36,7 @@ import json
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import anthropic
 from opentelemetry.sdk.resources import Resource
@@ -162,19 +163,25 @@ def serve(args) -> int:
 def run_worker(args) -> int:
     if args.repair_publish and not args.repair_lane:
         raise SystemExit("--repair-publish needs --repair-lane")
+    if args.deliver_only and args.repair_lane:
+        raise SystemExit("--deliver-only cannot start a repair lane")
+    if not args.deliver_only and not args.extractor:
+        raise SystemExit("worker needs --extractor unless --deliver-only is selected")
     contract = worker.CONTRACT_SHA256
-    extract = base.stub_extract if args.extractor == "stub" else base._extractor("opus")
-    email = worker.email_builder(contract, repro.PROJECT_ID)
     store.connect(args.db).close()  # schema and WAL once, before lanes race on a fresh DB
     stop = threading.Event()
-    lanes = [
-        worker.run_lane(
-            lambda: store.connect(args.db),
-            lambda c: worker.eval_step(c, extract, base.observation_from_record, email),
-            stop,
-        ),
-        worker.run_lane(lambda: store.connect(args.db), worker.deliver_step, stop),
-    ]
+    lanes = []
+    if not args.deliver_only:
+        extract = base.stub_extract if args.extractor == "stub" else base._extractor("opus")
+        email = worker.email_builder(contract, repro.PROJECT_ID)
+        lanes.append(
+            worker.run_lane(
+                lambda: store.connect(args.db),
+                lambda c: worker.eval_step(c, extract, base.observation_from_record, email),
+                stop,
+            )
+        )
+    lanes.append(worker.run_lane(lambda: store.connect(args.db), worker.deliver_step, stop))
     repair = None
     if args.repair_lane:  # imported only with consent: this lane can spend and publish
         import repair_coordinator
@@ -183,7 +190,8 @@ def run_worker(args) -> int:
         lanes.append(worker.run_lane(lambda: store.connect(args.db), repair.step, stop,
                                      idle_s=repair_coordinator.LANE_IDLE_S))  # fmt: skip
     mode = "off" if repair is None else "publish" if args.repair_publish else "grade_only"
-    print(f"worker up: extractor={args.extractor} contract={contract[:12]} repair_lane={mode}",
+    print(f"worker up: extractor={args.extractor if not args.deliver_only else 'off'} "
+          f"contract={contract[:12]} repair_lane={mode}",
           flush=True)  # fmt: skip
     try:
         time.sleep(args.seconds) if args.seconds else stop.wait()
@@ -267,10 +275,22 @@ def regrade(args) -> int:
     return 0
 
 
-def export(args) -> int:
-    """Send one turn's persisted spans to AX over HTTP and read them back by trace ID."""
+def send_trace(record) -> bool:
+    """Export the existing sanitized spans.v1 pack, with no evaluation SDK or labels."""
     from arize.otel import Endpoint, HTTPSpanExporter
 
+    base._ca_env()
+    remote = HTTPSpanExporter(space_id=repro.SPACE_ID,
+                              api_key=repro.keychain("feedback-loop-arize"),
+                              endpoint=Endpoint.ARIZE)  # fmt: skip
+    try:
+        return remote.export(base.replay_spans(record)).name == "SUCCESS"
+    finally:
+        remote.shutdown()
+
+
+def export(args) -> int:
+    """Send one turn's persisted spans to AX over HTTP and read them back by trace ID."""
     row = (
         store.connect(args.db)
         .execute(
@@ -282,16 +302,12 @@ def export(args) -> int:
         print("turn missing, not privacy-ok, or without persisted spans", file=sys.stderr)
         return 3
     record = json.loads(row["spans"])
-    base._ca_env()
-    remote = HTTPSpanExporter(space_id=repro.SPACE_ID,
-                              api_key=repro.keychain("feedback-loop-arize"),
-                              endpoint=Endpoint.ARIZE)  # fmt: skip
-    result = remote.export(base.replay_spans(record))
-    remote.shutdown()
-    back = base.readback_traces([record]) if result.name == "SUCCESS" else {}
-    print(json.dumps({"trace_id": record["trace_id"], "export": result.name,
+    accepted = send_trace(record)
+    back = base.readback_traces([record]) if accepted else {}
+    print(json.dumps({"trace_id": record["trace_id"],
+                      "export": "SUCCESS" if accepted else "FAILURE",
                       "unusable": base._unusable(record), "readback": back}))  # fmt: skip
-    ok = result.name == "SUCCESS" and back.get(record["trace_id"], {}).get("verified")
+    ok = accepted and back.get(record["trace_id"], {}).get("verified")
     return 0 if ok else 3
 
 
@@ -355,43 +371,42 @@ def rate_check(db, state_path, control: bool, alert_mode: str = "legacy") -> dic
     return {"report": report, "monitor": monitor}
 
 
-def export_facts(db, ledger) -> dict:
-    """One bounded ax_facts tick: sanitised persisted root traces over OTLP HTTP first (sent
-    once, read back by trace ID), then ready family facts over the supported HTTP SDK path."""
-    from arize import ArizeClient
-    from arize.otel import Endpoint, HTTPSpanExporter
-
-    from feedback_loop import ax_facts
-
-    base._ca_env()
-    key = repro.keychain("feedback-loop-arize")
-
-    def send(records) -> bool:
-        remote = HTTPSpanExporter(space_id=repro.SPACE_ID, api_key=key, endpoint=Endpoint.ARIZE)
-        try:
-            spans = [s for r in records for s in base.replay_spans(r)]
-            return remote.export(spans).name == "SUCCESS"
-        finally:
-            remote.shutdown()
-
-    def readback(records) -> dict:  # one read per trace per tick, no polling here
-        return base.readback_traces(records, attempts=1, wait_s=0)
-
-    return ax_facts.export_tick(db, ledger, client=ArizeClient(api_key=key),
-                                space_id=repro.SPACE_ID, project_name=repro.PROJECT,
-                                send=send, readback=readback)  # fmt: skip
-
-
 def quality_worker(args) -> int:
-    """Once-mode quality worker for stored turns: one actual native readback (both formats)
-    per turn, no saved files, no model call, no retry. Missing results stay pending."""
-    if args.alert_mode == "ax" and not (args.config and args.ax_facts_state):
-        raise SystemExit("--alert-mode ax needs --config and --ax-facts-state")
+    """Bounded native readback ticks with optional trace-only export and a repeating loop.
+    No direct model or label-upload calls. Missing AX results remain pending."""
+    if getattr(args, "loop", False):
+        if not args.config or args.interval < 5 or args.once:
+            raise SystemExit("--loop needs --config, interval >=5 and no --once")
+        once = SimpleNamespace(**(vars(args) | {"loop": False}))
+        try:
+            while True:
+                quality_worker(once)
+                time.sleep(args.interval)
+        except KeyboardInterrupt:
+            return 0
+    if args.alert_mode == "ax" and not args.config:
+        raise SystemExit("--alert-mode ax needs --config")
     if args.config:  # discovery: one bounded tick, no turn or run IDs from the operator
         try:
             config = native_quality.load_config(args.config.read_text())
         except (OSError, ValueError) as exc:
             raise SystemExit(f"config rejected: {exc}") from None
+        traces = None
+        if getattr(args, "trace_cursor", None):
+            from feedback_loop import trace_export
+
+            try:
+                traces = trace_export.tick(
+                    args.db,
+                    args.trace_cursor,
+                    send=send_trace,
+                    start_now=args.trace_from_now,
+                    valid=lambda r: trace_export.eligible(r, base.replay_spans),
+                )
+            except (OSError, ValueError):
+                traces = {"status": "cursor_error"}
+            # Trace delivery health is separate from native-result retrieval. A failed
+            # export must not prevent already-completed AX judgments from being read.
         cursor = None
         if args.cursor and args.cursor.exists():  # closed technical state: [created_at, id]
             state = json.loads(args.cursor.read_text())
@@ -399,14 +414,14 @@ def quality_worker(args) -> int:
                 raise SystemExit("cursor rejected")
             cursor = state.get("after")
         out = native_quality.tick(store.connect(args.db), config, cursor=cursor)
+        if traces is not None:
+            out["trace_export"] = traces
         if args.cursor:
             args.cursor.write_text(json.dumps({"schema": "quality_tick_cursor.v1",
                                                "after": out["cursor"]}))  # fmt: skip
         if args.rate_state:  # then one 24h rate check on the same DB, read-only source
             out["rate_check"] = rate_check(args.db, args.rate_state, args.control,
                                            args.alert_mode)  # fmt: skip
-        if args.alert_mode == "ax":
-            out["ax_facts"] = export_facts(args.db, args.ax_facts_state)
         print(json.dumps(out, indent=1, ensure_ascii=False))
         return 0
     if not args.turn_id:
@@ -434,7 +449,10 @@ def main(argv=None) -> int:
     sub.choices["serve"].add_argument(
         "--ax-bridge-state", type=base.Path, help="AX monitor bridge state, shown in the workbench"
     )
-    sub.choices["worker"].add_argument("--extractor", choices=["opus", "stub"], required=True)
+    sub.choices["worker"].add_argument("--extractor", choices=["opus", "stub"])
+    sub.choices["worker"].add_argument(
+        "--deliver-only", action="store_true", help="SMTP delivery only, no evaluation or repair"
+    )
     sub.choices["worker"].add_argument("--seconds", type=float, default=0)
     sub.choices["worker"].add_argument(
         "--repair-lane",
@@ -460,7 +478,17 @@ def main(argv=None) -> int:
     w = sub.choices["quality-worker"]
     w.add_argument("--turn-id", action="append", default=[])
     w.add_argument("--config", type=base.Path, help="native_live_tasks.v1 JSON: one tick")
-    w.add_argument("--once", action="store_true", help="one tick (the only mode)")
+    w.add_argument("--once", action="store_true", help="one bounded tick")
+    w.add_argument(
+        "--loop", action="store_true", help="repeat bounded trace-export/native-read ticks"
+    )
+    w.add_argument("--interval", type=float, default=30, help="seconds between bounded ticks")
+    w.add_argument("--trace-cursor", type=base.Path, help="source-bound trace acceptance cursor")
+    w.add_argument(
+        "--trace-from-now",
+        action="store_true",
+        help="initialize a new trace cursor at current DB end",
+    )
     w.add_argument("--cursor", type=base.Path, help="tick cursor file (own, technical)")
     w.add_argument("--rate-state", type=base.Path, help="rate monitor state DB: one 24h check")
     w.add_argument("--control", action="store_true", help="rate check in CONTROL mode")
@@ -470,7 +498,6 @@ def main(argv=None) -> int:
         default="legacy",
         help="ax: AX monitors own the 3 rates, local check reports only",
     )
-    w.add_argument("--ax-facts-state", type=base.Path, help="ax_facts ledger DB (own)")
     w.add_argument("--run", action="append", default=[], help="FAMILY=native task run ID")
     args = parser.parse_args(argv)
     commands = {"serve": serve, "worker": run_worker, "probe-opus": probe_opus, "regrade": regrade,

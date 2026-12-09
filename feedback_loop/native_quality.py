@@ -167,19 +167,39 @@ _V2_TEMPLATES = {
 }
 for _f, _s in V2.items():
     _s |= {"model": _V2_MODEL, "template_sha256": _V2_TEMPLATES[_f]}
-SPEC_VERSIONS = {"v1": SPECS, "v2": V2}
 CONTRACT_V2_SHA256 = hashlib.sha256(
     json.dumps(
         ["v2", V2, CHECKS_VERSION, security.SCHEMA, security.LOCAL_SCHEMA, SOURCE_PROJECT],
         sort_keys=True,
     ).encode()  # fmt: skip
 ).hexdigest()
-# The one contract whose rows are current (summaries, status, workbench). Rows of any other
-# contract stay as history and never count, so old v1 grades are not shown as v2.
-ACTIVE = "v2"
+# Route-reference v3 changes only the tool judge. Other family contracts stay v2 so
+# their already-imported results remain current. The new tool version is pinned after
+# remote creation/readback and is activated only after positive/negative calibration.
+V3 = V2 | {"tool_correctness": V2["tool_correctness"] | {
+    "eval_name": "tool_correctness_ctx_v3_dev",
+    "evaluator_version_id": "RXZhbHVhdG9yVmVyc2lvbjo0NTY4NTpjRnZm",
+    "template_sha256": "bcc957275d1be2fb688d7266c9e2c5eac58ef59a2346da9ef3b525f1f0d44691",
+    "reference_sha256": "954733966af79c4b2dc031d9ae898ab33da9b92e2eb90387f3ce3dce56f0f3af",
+}}  # fmt: skip
+SPEC_VERSIONS = {"v1": SPECS, "v2": V2, "v3": V3}
+TOOL_V3_CONTRACT_SHA256 = hashlib.sha256(
+    json.dumps(
+        ["tool_routes.v3", V3["tool_correctness"], CHECKS_VERSION, SOURCE_PROJECT], sort_keys=True
+    ).encode()
+).hexdigest()
+# The active bundle chooses current contracts per family. Earlier tool versions stay
+# as history, while unchanged families retain their existing contract and current rows.
+ACTIVE = "v3"
+
+
+def active_spec(family: str) -> dict:
+    return SPEC_VERSIONS[ACTIVE][family]
 
 
 def contract(family: str, version: str = "v1") -> str:
+    if version == "v3":
+        return TOOL_V3_CONTRACT_SHA256 if family == "tool_correctness" else CONTRACT_V2_SHA256
     if version == "v2":
         return CONTRACT_V2_SHA256
     return SECURITY_CONTRACT_SHA256 if family in SEMANTIC else CONTRACT_SHA256
@@ -785,7 +805,7 @@ def _keys(d, allowed, where):
 def load_config(text: str) -> dict:
     """Typed `native_live_tasks.v1` config. Closed keys. Every family must equal ONE code
     spec version exactly (eval name, evaluator version, label map, column mappings, model),
-    and all families must share that version. Reasoning params come from the code pin, never
+    with one compatible spec version shared by all families. Reasoning comes from the pin, never
     from the config. `continuous` is a typed bool, checked against each task's read-back
     state at tick time, never assumed. Anything else is a ConfigError."""
     c = _keys(json.loads(text), _CONFIG_KEYS, "config")
@@ -796,29 +816,33 @@ def load_config(text: str) -> dict:
           and isinstance(c["families"], list) and c["families"])  # fmt: skip
     if not ok:
         raise ConfigError("config: schema, project, continuous, cutoff, filter or families")
-    versions, families = set(), {}
+    versions, families = None, {}
     for i, f in enumerate(c["families"]):
         f = _keys(f, _FAMILY_KEYS, f"families[{i}]")
         fam = f["family"]
-        found = [v for v, specs in SPEC_VERSIONS.items()
-                 if (specs.get(fam) or {}).get("eval_name") == f["eval_name"]]  # fmt: skip
-        spec = SPEC_VERSIONS[found[0]][fam] if found else {}
-        pinned = (fam not in families and found
-                  and f["evaluator_version_id"] == spec["evaluator_version_id"]
-                  and f["label_map"] == {k: v[1] for k, v in spec["labels"].items()}
-                  and f["column_mappings"] == spec.get("column_mappings", f["column_mappings"])
-                  and f["requested_model"] in MODELS
-                  and f["requested_model"] == spec.get("model", {}).get(
-                      "model_name", f["requested_model"]))  # fmt: skip
+        found = set()
+        for version, specs in SPEC_VERSIONS.items():
+            spec = specs.get(fam) or {}
+            pinned = (fam not in families and f["eval_name"] == spec.get("eval_name")
+                      and spec.get("evaluator_version_id") is not None
+                      and f["evaluator_version_id"] == spec["evaluator_version_id"]
+                      and f["label_map"] == {k: v[1] for k, v in spec["labels"].items()}
+                      and f["column_mappings"] == spec.get("column_mappings", f["column_mappings"])
+                      and f["requested_model"] in MODELS
+                      and f["requested_model"] == spec.get("model", {}).get(
+                          "model_name", f["requested_model"]))  # fmt: skip
+            if pinned:
+                found.add(version)
         typed = all(isinstance(f[k], str) and RUN_ID.fullmatch(f[k])
                     for k in ("evaluator_id", "task_id"))  # fmt: skip
-        if not (pinned and typed):
+        if not (found and typed):
             raise ConfigError(f"families[{i}]: not pinned to one code spec, or untyped")
-        versions.add(found[0])
+        versions = found if versions is None else versions & found
         families[fam] = {"task_id": f["task_id"], "evaluator_id": f["evaluator_id"]}
-    if len(versions) != 1:
-        raise ConfigError("config: families must share one spec version")
-    return {"version": versions.pop(), "continuous": c["continuous"], "families": families,
+    if not versions:
+        raise ConfigError("config: families must share one compatible spec version")
+    version = ACTIVE if ACTIVE in versions else next(v for v in SPEC_VERSIONS if v in versions)
+    return {"version": version, "continuous": c["continuous"], "families": families,
             "setup_cutoff": _ts(c["setup_cutoff"].replace("Z", "+00:00"))}  # fmt: skip
 
 

@@ -1,0 +1,149 @@
+{
+  "schema": "native_flight_routes.v1",
+  "source_path": "data/flights.json",
+  "source_sha256": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b",
+  "reference_sha256": "954733966af79c4b2dc031d9ae898ab33da9b92e2eb90387f3ce3dce56f0f3af",
+  "scope": "Flight number and ordered route only. No flight dates or availability facts.",
+  "routes": [
+    {
+      "flight_number": "DL 412",
+      "origin": "New York",
+      "destination": "Los Angeles"
+    },
+    {
+      "flight_number": "B6 623",
+      "origin": "New York",
+      "destination": "Los Angeles"
+    },
+    {
+      "flight_number": "AA 118",
+      "origin": "Los Angeles",
+      "destination": "New York"
+    },
+    {
+      "flight_number": "DL 2119",
+      "origin": "Los Angeles",
+      "destination": "New York"
+    },
+    {
+      "flight_number": "UA 512",
+      "origin": "New York",
+      "destination": "Chicago"
+    },
+    {
+      "flight_number": "AA 340",
+      "origin": "New York",
+      "destination": "Chicago"
+    },
+    {
+      "flight_number": "UA 513",
+      "origin": "Chicago",
+      "destination": "New York"
+    },
+    {
+      "flight_number": "DL 883",
+      "origin": "New York",
+      "destination": "Miami"
+    },
+    {
+      "flight_number": "B6 1029",
+      "origin": "New York",
+      "destination": "Miami"
+    },
+    {
+      "flight_number": "AA 2210",
+      "origin": "Miami",
+      "destination": "New York"
+    },
+    {
+      "flight_number": "UA 837",
+      "origin": "San Francisco",
+      "destination": "Tokyo"
+    },
+    {
+      "flight_number": "NH 7",
+      "origin": "San Francisco",
+      "destination": "Tokyo"
+    },
+    {
+      "flight_number": "NH 105",
+      "origin": "Los Angeles",
+      "destination": "Tokyo"
+    },
+    {
+      "flight_number": "UA 838",
+      "origin": "Tokyo",
+      "destination": "San Francisco"
+    },
+    {
+      "flight_number": "DL 24",
+      "origin": "New York",
+      "destination": "London"
+    },
+    {
+      "flight_number": "BA 178",
+      "origin": "London",
+      "destination": "New York"
+    },
+    {
+      "flight_number": "AF 23",
+      "origin": "New York",
+      "destination": "Paris"
+    },
+    {
+      "flight_number": "DL 263",
+      "origin": "New York",
+      "destination": "Paris"
+    },
+    {
+      "flight_number": "AF 22",
+      "origin": "Paris",
+      "destination": "New York"
+    },
+    {
+      "flight_number": "BA 306",
+      "origin": "London",
+      "destination": "Paris"
+    },
+    {
+      "flight_number": "AF 1681",
+      "origin": "Paris",
+      "destination": "London"
+    },
+    {
+      "flight_number": "UA 2044",
+      "origin": "Chicago",
+      "destination": "Denver"
+    },
+    {
+      "flight_number": "UA 2045",
+      "origin": "Denver",
+      "destination": "Chicago"
+    },
+    {
+      "flight_number": "WN 1512",
+      "origin": "Chicago",
+      "destination": "Miami"
+    },
+    {
+      "flight_number": "UA 690",
+      "origin": "San Francisco",
+      "destination": "Los Angeles"
+    },
+    {
+      "flight_number": "DL 1580",
+      "origin": "Los Angeles",
+      "destination": "San Francisco"
+    },
+    {
+      "flight_number": "UA 421",
+      "origin": "New York",
+      "destination": "San Francisco"
+    },
+    {
+      "flight_number": "DL 310",
+      "origin": "San Francisco",
+      "destination": "New York"
+    }
+  ]
+}

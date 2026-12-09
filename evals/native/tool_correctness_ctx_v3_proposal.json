@@ -1,0 +1,49 @@
+{
+  "schema": "native_tool_judge_proposal.v1",
+  "eval_name": "tool_correctness_ctx_v3_dev",
+  "template_path": "evals/native/tool_correctness_ctx_v3_dev.txt",
+  "template_sha256": "bcc957275d1be2fb688d7266c9e2c5eac58ef59a2346da9ef3b525f1f0d44691",
+  "reference_path": "evals/native/tool_correctness_ctx_v3_routes.json",
+  "reference_sha256": "954733966af79c4b2dc031d9ae898ab33da9b92e2eb90387f3ce3dce56f0f3af",
+  "source_sha256": "33a553efe0617a3fb6620aebac5fc7794997371f45fe11032a71842ef340145b",
+  "labels": {
+    "correct": 1,
+    "incorrect": 0,
+    "unknown": -1
+  },
+  "model": {
+    "model_name": "claude-opus-5-5",
+    "reasoning_effort": "high",
+    "max_completion_tokens": 16000
+  },
+  "column_mappings": {
+    "input": "input",
+    "output": "output",
+    "tool_context": "attributes.feedback_loop.tool_context"
+  },
+  "controls": {
+    "positive": "NH 105 Los Angeles -> Tokyo is correct",
+    "negative": "NH 105 Tokyo -> Los Angeles is incorrect",
+    "missing_reference": "An unknown flight_number is unknown, not a forced failure"
+  },
+  "evaluator_version_id": "RXZhbHVhdG9yVmVyc2lvbjo0NTY4NTpjRnZm",
+  "evaluator_id": "RXZhbHVhdG9yOjIzODA2OjY0R3g=",
+  "activation": "ACTIVE_AFTER_POSITIVE_AND_NEGATIVE_ROUTE_CALIBRATION",
+  "calibration": {
+    "scope": "Two genuine route examples, not human-validated production accuracy",
+    "negative": {
+      "turn_id": "ca5d1705-15ff-4f32-aa66-8e922aeb6608",
+      "span_id": "817a3679c45a9fad",
+      "label": "incorrect",
+      "score": 0,
+      "run_id": "VGVtcGxhdGVFdmFsdWF0aW9uVGFza1J1bjozMDA2OTU1MDprbW00"
+    },
+    "positive": {
+      "turn_id": "7aeb1b19-8972-4088-a9da-016101eb11ef",
+      "span_id": "1ca104c810513a6f",
+      "label": "correct",
+      "score": 1,
+      "run_id": "VGVtcGxhdGVFdmFsdWF0aW9uVGFza1J1bjozMDA2OTcxNTptUzRi"
+    }
+  }
+}

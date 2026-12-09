@@ -28,16 +28,25 @@ async def fixture_progress(turn_id: str):
         yield event
 
 
-def build_app(db: Path, source: str, fixture: bool, status_refresh=None):
+def build_app(
+    db: Path, source: str, fixture: bool, status_refresh=None, repair_run=None, bridge_status=None
+):
     from fastapi import FastAPI
 
     from feedback_loop.workbench import make_router
+
+    read_bridge = None
+    if bridge_status is not None:
+        from feedback_loop import ax_monitor_bridge
+
+        def read_bridge():
+            return ax_monitor_bridge.status(bridge_status)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(make_router(
         db, source=source, progress=fixture_progress if fixture else None,
         progress_label="fixture" if fixture else "integrated",
-        status_refresh=status_refresh))  # fmt: skip
+        status_refresh=status_refresh, repair_run=repair_run, bridge=read_bridge))  # fmt: skip
     return app
 
 
@@ -47,6 +56,12 @@ def main(argv=None) -> int:
     parser.add_argument("--source", choices=["live", "control", "development"], required=True)
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--fixture-progress", action="store_true")
+    parser.add_argument(
+        "--repair-run", type=Path, help="Read-only selected coordinator run directory"
+    )
+    parser.add_argument(
+        "--ax-bridge-status", type=Path, help="Read-only AX monitor poller status file"
+    )
     parser.add_argument("--ci-result", type=Path, help="Recorded CI bundle and sealed verdict")
     parser.add_argument(
         "--sync-ci",
@@ -73,7 +88,9 @@ def main(argv=None) -> int:
         def refresh():
             return incident_status.sync(args.db, args.ci_result)
 
-    app = build_app(args.db, args.source, args.fixture_progress, refresh)
+    app = build_app(
+        args.db, args.source, args.fixture_progress, refresh, args.repair_run, args.ax_bridge_status
+    )
     print(f"workbench: http://127.0.0.1:{args.port}/ops/ source={args.source}", flush=True)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
     return 0

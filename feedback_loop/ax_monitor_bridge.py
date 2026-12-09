@@ -1,44 +1,19 @@
-"""Read-only bridge from the three native AX quality-rate monitors to the app incidents.
+"""Poll native AX judge rate monitors and send one Mailpit alert per breach episode.
 
-AX owns the rolling 24h rates (clarification, tool_correctness, helpfulness, the families of
-rate_monitor.QUALITY). This module only reads each configured monitor's status with a
-GraphQL query and turns a trigger episode into one app incident, through the existing
-store incidents, outbox and delivery lane. It computes no rate and holds no threshold of its
-own: the expected threshold and window come from rate_monitor.
+AX owns the rolling 24h rates for clarification, tool correctness and helpfulness.
+The bridge validates the pinned native judge name, decisive-label filter, live root scope,
+threshold and window before trusting a trigger. UNKNOWN and missing judgments do not
+count as passes or failures, so these are rates of evaluated turns, not all requests.
+Local code checks stay separate and no custom evaluation upload or fact ledger is needed.
 
-Per configured monitor, each poll:
-- validates the monitor's metric source before trusting its status: avg of
-  `eval.<fact_eval>.score`, lessThan 1 - rate_monitor.THRESHOLD, moving 24h window, and
-  exactly the filters root span, traffic class and (production) decisive labels pass/fail.
-  `fact_eval` is the canonical combined per-turn fact eval name from the source-owned
-  policy identity. A monitor still pointed at a raw native judge label, another version or
-  extra filters is `config_error`, never trusted, since raw native labels miss failures.
-- API failure or a missing monitor is a read `error`/`config_error`. Any AX status other
-  than a consistent triggered or cleared (noData included) is degraded. Neither changes an
-  incident or sends anything, and no no-data alert is invented.
-- triggered with no open incident for this monitor opens one through store.monitor_alert
-  (one episode, one email). triggered while open changes nothing. cleared closes it through
-  store.monitor_recovered, so a re-breach starts a new incident. Retries of the same email
-  reuse its Message-ID in the existing outbox lane.
-- AX mute (notificationsEnabled false) is respected: no incident is opened and an open
-  incident's unsent email is held (outbox status `held_muted`) until AX is unmuted.
-  Only control mode overrides mute, and only for CONTROL_MONITORS on a separate DB.
-- Failing turns come from an injected `resolve(family, window_start, window_end)` callback
-  that reads the app's own fact ledger (AX filtered export cannot see eval columns). The
-  window is AX's 24h ending at the monitor's evaluatedAt, and each row must carry its root
-  turn time `turn_at` inside it (not the time the fact was written, so an old turn exported
-  late is not counted in a new window). A row outside the window or malformed makes the
-  whole mapping untrusted. The result is a local correlation, not AX's exact contributing
-  rows: an SDK ack does not prove AX counted a row.
-- Repair is not decided here. Only for a NEW incident, never in control mode, and only with
-  a trusted non-empty mapping, the bridge calls the injected `handoff(conn, incident_id,
-  family, turns)` once. The app's adapter maps the turns to its own occurrences and applies
-  the existing repair gate (security and unsupported context stay human only). With no
-  handoff configured, which is the default, the incident is for a human.
+An unmuted triggered episode opens one incident and outbox email. Repeated polls do not
+resend, a clear closes the episode, and a later breach opens a new incident. AX mute is
+respected, including pending retries. Transport errors, noData and invalid monitor sources
+are displayed as unavailable or degraded, never invented quality alerts.
 
-The bridge keeps one small durable status file, the workbench read model (`status`,
-schema ax_bridge_status.v1). `poll_interval_s` is how often the bridge reads AX monitor
-status. It does not include AX ingestion lag or AX monitor evaluation cadence.
+Native monitor incidents require human investigation and never start automatic repair.
+The local price/availability and security lanes remain separate. CONTROL mode is a labelled,
+allowlisted synthetic plumbing check on a separate database, not evidence of agent quality.
 """
 
 import datetime as dt
@@ -51,7 +26,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from feedback_loop import rate_monitor, store
+from feedback_loop import native_quality, rate_monitor, store
 
 FAMILIES = rate_monitor.QUALITY
 POLL_S = 30  # proposed default bridge poll, not an AX SLA
@@ -70,16 +45,13 @@ QUERY = (
 )
 _MONITOR_ID = re.compile(r"[A-Za-z0-9+/]{8,120}={0,2}")
 _EVAL = re.compile(r"[A-Za-z0-9_]{1,100}")
-_ID = {"turn_id": re.compile(r"[0-9a-f-]{36}"), "trace_id": re.compile(r"[0-9a-f]{32}"),
-       "root_span_id": re.compile(r"[0-9a-f]{16}")}  # fmt: skip
-_OUTCOME = re.compile(r"[a-z][a-z_]{0,39}")  # handoff result is a closed code, never text
 
 
 @dataclass(frozen=True)
 class Watch:
     family: str
     monitor_id: str
-    fact_eval: str  # canonical combined fact eval name, never a raw native judge label
+    fact_eval: str  # pinned AX native judge eval name, or the allowlisted CONTROL eval
 
     def __post_init__(self):
         if self.family not in FAMILIES:
@@ -131,7 +103,10 @@ def _write_status(path: Path, status: dict) -> None:
 
 
 def check_source(m: dict, watch: Watch, *, control: bool) -> str | None:
-    """None when the monitor computes exactly the canonical fact rate, else a reason code."""
+    """None only for the pinned native judge rate and its decisive-label population."""
+    expected = CONTROL_EVAL if control else native_quality.active_spec(watch.family)["eval_name"]
+    if watch.fact_eval != expected:
+        return "source_mismatch_policy"
     w = m.get("primaryMetricWindow") or {}
     have = {(f.get("operator"), (f.get("dimension") or {}).get("name"),
              tuple(sorted(v.get("value") for v in f.get("dimensionValues") or [])))
@@ -139,8 +114,12 @@ def check_source(m: dict, watch: Watch, *, control: bool) -> str | None:
     want = {("equals", "parent_id", ("NULL",)),
             ("equals", "attributes.feedback_loop.traffic_class",
              ("capability_probe",) if control else ("live",))}  # fmt: skip
-    if not control:  # production facts score unknown as no score: decisive labels only
-        want.add(("equals", f"eval.{watch.fact_eval}.label", ("fail", "pass")))
+    if not control:
+        labels = native_quality.active_spec(watch.family)["labels"]
+        decisive = tuple(
+            sorted(k for k, (outcome, _) in labels.items() if outcome in ("PASS", "FAIL"))
+        )
+        want.add(("equals", f"eval.{watch.fact_eval}.label", decisive))
     threshold = m.get("threshold")
     checks = {
         "source_eval": (w.get("dimension") or {}).get("name") == f"eval.{watch.fact_eval}.score",
@@ -201,44 +180,7 @@ def _turn_at(value) -> dt.datetime | None:
     return t if t.tzinfo else None
 
 
-def _failing_turns(resolve, family, start, end) -> tuple[list[dict], str]:
-    """Local mapping from the resolver callback, trusted only when every row is well formed
-    and its root turn time lies in (start, end]. A failure is recorded, never guessed, and
-    never blocks the alert itself (AX owns the rate)."""
-    lo, hi = dt.datetime.fromisoformat(start), dt.datetime.fromisoformat(end)
-    try:
-        turns = list(resolve(family, start, end))
-    except Exception:  # noqa: BLE001  callback boundary: record a class, no text
-        return [], "resolver_error"
-    clean = []
-    for t in turns:
-        at = _turn_at(t.get("turn_at")) if isinstance(t, dict) else None
-        if (
-            at is None
-            or not lo < at <= hi
-            or not all(isinstance(t.get(k), str) and rx.fullmatch(t[k]) for k, rx in _ID.items())
-        ):
-            return [], "resolver_invalid"
-        clean.append({**{k: t[k] for k in _ID}, "turn_at": _iso(at)})
-    return clean, "resolved" if clean else "resolved_none"
-
-
-def _handoff(handoff, conn, incident_id, family, turns, resolution, control) -> str:
-    """Once per new incident. Every skip leaves the incident with a human."""
-    if control:
-        return "skipped_control"
-    if handoff is None:
-        return "not_configured"
-    if resolution != "resolved":
-        return "skipped_untrusted_mapping"
-    try:
-        out = handoff(conn, incident_id, family, [dict(t) for t in turns])
-    except Exception:  # noqa: BLE001  callback boundary: record a class, no text
-        return "handoff_error"
-    return out if isinstance(out, str) and _OUTCOME.fullmatch(out) else "handoff_invalid"
-
-
-def _message(watch, m, control, turns, resolution, start, end) -> tuple[str, str]:
+def _message(watch, m, control, start, end) -> tuple[str, str]:
     """Fixed text plus validated identifiers only, no user or model text."""
     tag = "CONTROL" if control else "QUALITY"
     subject = (f"[{tag}][feedback-loop] AX {watch.family} fail rate above"
@@ -246,16 +188,15 @@ def _message(watch, m, control, turns, resolution, start, end) -> tuple[str, str
     lines = [
         "CONTROL capability probe: synthetic data, NOT agent quality." if control else
         "Native AX monitor triggered on live root turns (one turn is one sample).",
-        f"Family: {watch.family}, fact eval: {watch.fact_eval}",
+        f"Family: {watch.family}, native AX judge: {watch.fact_eval}",
         f"AX monitor: {watch.monitor_id}, evaluated at {m['evaluatedAt']}",
         f"AX value: pass rate {m['latestComputedValue']:.4f} < {m['threshold']}"
         f" (fail rate > {rate_monitor.THRESHOLD:.0%}, unknown excluded)",
         f"Window: {start} to {end} (UTC, moving 24h ending at evaluation)",
-        f"Local correlation from the app fact ledger: {resolution}, {len(turns)} failing"
-        " turns by root turn time in this window. Not AX's exact contributing rows.",
-        *(f"  turn {t['turn_id']} at {t['turn_at']} trace {t['trace_id']} root span"
-          f" {t['root_span_id']}" for t in turns[:20]),
-        "Repair: decided after this alert by the app's existing repair gate, human by default.",
+        "Population: completed native PASS/FAIL judgments on live root turns. UNKNOWN and "
+        "missing judgments are excluded. Local checks are not included in this rate.",
+        "Review the monitor and its traces in AX to investigate the affected requests.",
+        "Repair: human investigation required. This monitor does not start automatic repair.",
         "AX ingestion lag and monitor cadence apply. This is not an immediate alert.",
         "One email per trigger episode. A clear then re-breach opens a new incident.",
     ]  # fmt: skip
@@ -275,7 +216,7 @@ def _hold(conn, incident_id: str, hold: bool) -> int:
             " AND status='held_muted'", (store.now(), incident_id)).rowcount  # fmt: skip
 
 
-def _step(conn, watch, m, *, control, resolve, handoff) -> dict:
+def _step(conn, watch, m, *, control) -> dict:
     key = _key(watch, control)
     open_ = _open_incident(conn, key)
     if m.get("status") == "cleared" and m.get("isTriggered") is False:
@@ -301,18 +242,14 @@ def _step(conn, watch, m, *, control, resolve, handoff) -> dict:
                 "incident": open_["incident_id"]}  # fmt: skip
     end = _turn_at(m["evaluatedAt"])  # timezone-aware, checked in tick
     start, end = _iso(end - rate_monitor.WINDOW), _iso(end)
-    turns, resolution = _failing_turns(resolve, watch.family, start, end)
-    subject, body = _message(watch, m, control, turns, resolution, start, end)
+    subject, body = _message(watch, m, control, start, end)
     opened = store.monitor_alert(
         conn, key=key, rule=f"ax_{'control' if control else 'rate'}_{watch.family}",
         rule_version=watch.fact_eval, severity="CONTROL" if control else "QUALITY",
         subject=subject, body=body)  # fmt: skip
     if not opened:
         return {"action": "open_unchanged", "incident": None}
-    result = _handoff(handoff, conn, opened[0], watch.family, turns, resolution, control)
-    out = {"action": "opened", "incident": opened[0], "resolution": resolution,
-           "handoff": result}  # fmt: skip
-    return {**out, "degraded": result} if result in ("handoff_error", "handoff_invalid") else out
+    return {"action": "opened", "incident": opened[0], "handoff": "human_only"}
 
 
 def config_error(status_path: Path, reason: str, base: dict) -> dict:
@@ -327,17 +264,15 @@ def tick(
     watches,
     *,
     fetch,
-    resolve,
     control: bool,
     db_path: Path,
     status_path: Path,
-    handoff=None,
     interval_s: float = POLL_S,
     now: dt.datetime | None = None,
 ) -> dict:
     """One poll of every watched monitor. `fetch(monitor_id)` returns the GraphQL Monitor
-    node or None and raises on transport failure. `handoff` is the optional repair handoff
-    (None: human only). Never raises for one monitor's failure.
+    node or None and raises on transport failure. Native-only alerts require human
+    investigation. Never raises for one monitor's failure.
     Returns the new status plus `degraded`, the reason codes needing a human."""
     now = now or dt.datetime.now(dt.UTC)
     prev = status(status_path)
@@ -375,9 +310,7 @@ def tick(
             monitors.append({**row, "evaluated_at": None, "read": "error",
                              "reason": "ax_evaluated_at_invalid"})  # fmt: skip
             continue
-        monitors.append(
-            {**row, **_step(conn, w, m, control=control, resolve=resolve, handoff=handoff)}
-        )
+        monitors.append({**row, **_step(conn, w, m, control=control)})
     degraded = [f"{r['family']}:{r.get('reason') or r.get('degraded')}" for r in monitors
                 if r["read"] != "ok" or r.get("degraded")]  # fmt: skip
     reads = {r["read"] for r in monitors}

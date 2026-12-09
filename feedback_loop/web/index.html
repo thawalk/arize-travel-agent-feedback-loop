@@ -12,8 +12,7 @@
   <header>
     <div>
       <h1>Feedback loop workbench</h1>
-      <p class="sub">Recorded activity from one selected database. This is not the complete history of
-        every test. Refresh reloads the saved results. Times are shown in UTC.</p>
+      <p class="sub">Inspect a recorded request, understand its evaluation, and follow the incident through review.</p>
     </div>
     <div class="head-meta">
       <span id="source" class="badge">loading</span>
@@ -30,13 +29,14 @@
     <a href="#ax-bridge">AX monitoring</a><a href="#progress">Progress</a>
   </nav>
   <main>
+    <section id="run-summary" aria-label="Selected run summary"><div class="body"></div></section>
     <section id="incidents"><h2>Incidents</h2><p class="section-help">Detected problems and proposed fixes. An open incident is not resolved just because a repair attempt finished.</p><div class="body"></div></section>
     <section id="jobs"><h2>Background work</h2><p class="section-help">Evaluation and investigation tasks. Completed means the task finished, not that the answer or fix passed.</p><div class="body"></div></section>
     <section id="outbox"><h2>Alert emails</h2><p class="section-help">Email delivery records for this database. Mailpit may also contain messages from other runs.</p><div class="body"></div></section>
     <section id="evaluations"><h2>Evaluation results</h2><p class="section-help">Checks of individual agent responses. PASS, FAIL and UNKNOWN are different outcomes. UNKNOWN is not a pass.</p><div class="body"></div></section>
     <section id="coverage"><h2>Evaluation coverage</h2><p class="section-help">Which requests have been checked, and which are still missing results.</p><div class="body"></div></section>
     <section id="usage"><h2>Model usage</h2><p class="section-help">Recorded calls and tokens, grouped by component. Agent, evaluator and repair activity are separate.</p><div class="body"></div></section>
-    <section id="ax-bridge"><h2>AX monitoring connection</h2><p class="section-help">Reads AX monitor states back into the app. A connected bridge does not by itself prove all labels arrived in AX.</p><div class="body"></div></section>
+    <section id="ax-bridge"><h2>AX monitoring connection</h2><p class="section-help">Polls AX monitors of native judge results and queues Mailpit alerts. Rates cover evaluated PASS/FAIL turns only. UNKNOWN and missing judgments are excluded. Local checks remain separate, and monitor alerts request human investigation.</p><div class="body"></div></section>
     <section id="progress">
       <h2>Turn progress</h2>
       <div id="progress-status" class="banner"></div>

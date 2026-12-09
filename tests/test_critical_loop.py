@@ -605,3 +605,62 @@ def test_hotel_context_still_uses_the_captured_search(loop, tmp_path, monkeypatc
     assert item["args"] == CASE["checks"][0]["args"]
     assert item["beyond_truth"] == ["Le Marais Boutique"]
     assert ctx["prior_attempts"] == []
+
+
+def test_ax_quality_worker_reads_native_results_without_exporting_custom_facts(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    config = tmp_path / "native.json"
+    config.write_text("{}")
+    monkeypatch.setattr(cl.native_quality, "load_config", lambda _: {})
+    monkeypatch.setattr(cl.native_quality, "tick", lambda *a, **kw: {"cursor": None})
+
+    def forbidden_upload(*_):
+        raise AssertionError("AX native monitor mode must not upload custom labels")
+
+    monkeypatch.setattr(cl, "export_facts", forbidden_upload, raising=False)
+    args = SimpleNamespace(
+        alert_mode="ax",
+        config=config,
+        cursor=None,
+        rate_state=None,
+        db=tmp_path / "native.sqlite3",
+        control=False,
+    )
+    assert cl.quality_worker(args) == 0
+
+
+def test_delivery_only_worker_never_initializes_or_claims_paid_work(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    def forbidden(*a, **kw):
+        raise AssertionError("delivery-only worker must not evaluate or repair")
+
+    monkeypatch.setattr(cl.base, "_extractor", forbidden)
+    monkeypatch.setattr(cl.worker, "eval_step", forbidden)
+    deliveries = []
+    monkeypatch.setattr(cl.worker, "deliver_step", lambda c: deliveries.append(True))
+
+    def run_lane(connect, step, stop, **kw):
+        conn = connect()
+        try:
+            step(conn)
+        finally:
+            conn.close()
+        return SimpleNamespace(join=lambda **kw: None)
+
+    monkeypatch.setattr(cl.worker, "run_lane", run_lane)
+    args = SimpleNamespace(
+        deliver_only=True,
+        repair_lane=False,
+        repair_publish=False,
+        extractor=None,
+        db=tmp_path / "outbox.sqlite3",
+        seconds=0.001,
+    )
+    assert cl.run_worker(args) == 0 and deliveries == [True]
+    args.repair_lane = True
+    with pytest.raises(SystemExit, match="cannot start a repair lane"):
+        cl.run_worker(args)

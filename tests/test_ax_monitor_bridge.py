@@ -10,10 +10,11 @@ import hashlib
 import pytest
 
 from feedback_loop import ax_monitor_bridge as bridge
-from feedback_loop import notify, store, workbench, worker
+from feedback_loop import native_quality, notify, store, workbench, worker
 
 MID = "TW9uaXRvcjo3MDQxMzk6Q3BsbA=="  # DEMO clarification monitor ID, used offline only
-FACT = "clarification_fact_0123456789ab"
+FACT = native_quality.active_spec("clarification")["eval_name"]
+COMBINED = "clarification_fact_0123456789ab"
 WATCH = bridge.Watch("clarification", MID, FACT)
 TURN = {"turn_id": "6f1c2d3e-4a5b-4c6d-8e9f-0a1b2c3d4e5f", "trace_id": "a" * 32,
         "root_span_id": "b" * 16, "turn_at": "2026-12-08T09:00:00+00:00"}  # fmt: skip
@@ -78,10 +79,17 @@ def _monitor(
     status="triggered", *, muted=False, source=FACT, evaluated="2026-12-08T10:00:00Z", mid=MID
 ):
     control = mid in bridge.CONTROL_MONITORS
+    if control:
+        source = bridge.CONTROL_EVAL
     filters = [("parent_id", ["NULL"]), ("attributes.feedback_loop.traffic_class",
                ["capability_probe" if control else "live"])]  # fmt: skip
     if not control:
-        filters.append((f"eval.{source}.label", ["pass", "fail"]))
+        labels = (
+            ["correct", "incorrect"]
+            if source == native_quality.active_spec("tool_correctness")["eval_name"]
+            else ["pass", "fail"]
+        )
+        filters.append((f"eval.{source}.label", labels))
     return {
         "id": mid, "status": status, "isTriggered": status == "triggered",
         "notificationsEnabled": not muted, "evaluatedAt": evaluated, "latestComputedValue": 0.9,
@@ -99,10 +107,8 @@ def _tick(
     monitor,
     minutes,
     *,
-    resolve=lambda *a: [TURN],
     watches=(WATCH,),
     control=False,
-    handoff=None,
 ):
     conn, db, status, *_ = env
 
@@ -112,8 +118,8 @@ def _tick(
         return monitor
 
     now = T0 + dt.timedelta(minutes=minutes)
-    return bridge.tick(conn, list(watches), fetch=fetch, resolve=resolve, control=control,
-                       db_path=db, status_path=status, now=now, handoff=handoff)  # fmt: skip
+    return bridge.tick(conn, list(watches), fetch=fetch, control=control,
+                       db_path=db, status_path=status, now=now)  # fmt: skip
 
 
 def test_one_email_per_trigger_episode_and_rebreach_opens_a_new_one(env):
@@ -126,7 +132,8 @@ def test_one_email_per_trigger_episode_and_rebreach_opens_a_new_one(env):
         assert _tick(env, _monitor(), minute)["monitors"][0]["action"] == "open_unchanged"
     deliver()
     assert len(sent) == 1 and sent[0][2].endswith(".r1@feedback-loop.example.test>")
-    assert "[QUALITY]" in sent[0][0] and TURN["turn_id"] in sent[0][1]
+    assert "[QUALITY]" in sent[0][0] and "native AX judge: clarification_ctx_v2_dev" in sent[0][1]
+    assert "Local checks are not included" in sent[0][1] and TURN["turn_id"] not in sent[0][1]
 
     assert _tick(env, _monitor("cleared"), 3)["monitors"][0]["action"] == "recovered"
     assert (
@@ -142,7 +149,7 @@ def test_one_email_per_trigger_episode_and_rebreach_opens_a_new_one(env):
     assert s["last_success_at"] == "2026-12-08T10:09:00+00:00"
 
 
-def test_mute_failures_and_raw_native_sources_never_notify(env):
+def test_mute_failures_and_wrong_eval_sources_never_notify(env):
     conn, db, status_path, sent, deliver = env
     # Muted from the start: no incident at all.
     assert _tick(env, _monitor(muted=True), 0)["monitors"][0]["action"] == "muted_no_incident"
@@ -157,8 +164,8 @@ def test_mute_failures_and_raw_native_sources_never_notify(env):
     out = _tick(env, RuntimeError("secret-bearing transport detail"), 3)
     assert out["state"] == "error" and out["last_success_at"] == ok_at
     assert "secret" not in status_path.read_text()
-    # Still on the raw native judge label: config_error, never trusted, even when unmuted.
-    raw = _tick(env, _monitor(source="clarification_ctx_v2_dev"), 4)
+    # Combined upload labels are no longer the monitored source.
+    raw = _tick(env, _monitor(source=COMBINED), 4)
     assert raw["state"] == "config_error" and raw["degraded"] == [
         "clarification:source_mismatch_source_eval"]  # fmt: skip
     # noData is not healthy and not an alert: connected read, degraded monitor, no change.
@@ -174,7 +181,9 @@ def test_mute_failures_and_raw_native_sources_never_notify(env):
     assert len(sent) == 1
 
     # CONTROL never shares production state or monitors.
-    control = bridge.Watch("clarification", next(iter(bridge.CONTROL_MONITORS)), FACT)
+    control = bridge.Watch(
+        "clarification", next(iter(bridge.CONTROL_MONITORS)), bridge.CONTROL_EVAL
+    )
     assert _tick(env, _monitor(), 7, watches=(control,))["last_error_class"] == (
         "production_watches_control_monitor")  # fmt: skip
     conn.execute("INSERT INTO turns (turn_id, traffic_class, record, created_at)"
@@ -183,62 +192,26 @@ def test_mute_failures_and_raw_native_sources_never_notify(env):
         "control_db_has_live_turns")  # fmt: skip
 
 
-def test_repair_handoff_runs_once_per_new_incident_and_only_on_a_trusted_mapping(env):
-    calls = []
-
-    def handoff(conn, incident_id, family, turns):
-        calls.append((incident_id, family, turns))
-        return "queued"
-
-    # Muted: no incident, so no handoff. Repeated polls of one episode: one call.
-    _tick(env, _monitor(muted=True), 0, handoff=handoff)
-    first = _tick(env, _monitor(), 1, handoff=handoff)["monitors"][0]
-    _tick(env, _monitor(), 2, handoff=handoff)
-    assert first["handoff"] == "queued" and len(calls) == 1
-    assert calls[0][1:] == ("clarification", [{k: TURN[k] for k in
-                            ("turn_id", "trace_id", "root_span_id", "turn_at")}])  # fmt: skip
-
-    # A turn outside AX's window (an old turn whose fact was written late) is untrusted:
-    # the alert still opens for a human, the handoff is skipped.
-    old = {**TURN, "turn_at": "2026-12-07T09:00:00+00:00"}
-    _tick(env, _monitor("cleared"), 3, handoff=handoff)
-    second = _tick(env, _monitor(evaluated="2026-12-08T12:00:00Z"), 4, handoff=handoff,
-                   resolve=lambda *a: [old])["monitors"][0]  # fmt: skip
-    assert (second["action"], second["resolution"], second["handoff"]) == (
-        "opened", "resolver_invalid", "skipped_untrusted_mapping")  # fmt: skip
-    assert len(calls) == 1
-
-    # A failing adapter is degraded for a human, and the email is still queued.
-    def broken(*_):
-        raise RuntimeError("adapter detail")
-
-    _tick(env, _monitor("cleared"), 5)
-    third = _tick(env, _monitor(evaluated="2026-12-08T14:00:00Z"), 6, handoff=broken)
-    assert third["degraded"] == ["clarification:handoff_error"]
-    conn = env[0]
-    assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 3
-
-    # CONTROL is never handed to repair, even when a handoff is passed in.
-    control_db = env[1].parent / "control.sqlite3"
-    control_env = (store.connect(control_db), control_db, env[1].parent / "c.json", [], None)
-    control = bridge.Watch("clarification", next(iter(bridge.CONTROL_MONITORS)), FACT)
-    out = _tick(control_env, _monitor(mid=control.monitor_id), 7, watches=(control,),
-                control=True, handoff=handoff)["monitors"][0]  # fmt: skip
-    control_env[0].close()
-    assert (out["action"], out["handoff"], len(calls)) == ("opened", "skipped_control", 1)
+def test_native_trigger_needs_no_fact_resolver_and_never_queues_repair(env):
+    out = _tick(env, _monitor(), 0)["monitors"][0]
+    assert out["action"] == "opened" and out["handoff"] == "human_only"
+    assert env[0].execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
 
 
 def test_workbench_is_ready_to_alert_only_when_every_rate_monitor_has_a_known_unmuted_status(env):
     conn, db, status_path, *_ = env
     ids = {f: f"TW9uaXRvcjo{i}OkFsZXJ0" for i, f in enumerate(bridge.FAMILIES)}
-    rate = [bridge.Watch(f, ids[f], FACT) for f in bridge.FAMILIES]
+    rate = [
+        bridge.Watch(f, ids[f], native_quality.active_spec(f)["eval_name"]) for f in bridge.FAMILIES
+    ]
     extra = bridge.Watch("clarification", "TW9uaXRvcjo5OkR1cGU=", FACT)
 
     def view(watches, status="cleared", muted=()):
         def fetch(mid):
-            return {**_monitor(status, muted=mid in muted), "id": mid}
+            watch = next(w for w in watches if w.monitor_id == mid)
+            return {**_monitor(status, muted=mid in muted, source=watch.fact_eval), "id": mid}
 
-        bridge.tick(conn, watches, fetch=fetch, resolve=lambda *a: [], control=False,
+        bridge.tick(conn, watches, fetch=fetch, control=False,
                     db_path=db, status_path=status_path, now=T0)  # fmt: skip
         return workbench.bridge_view(lambda: bridge.status(status_path), T0)
 
@@ -256,14 +229,80 @@ def test_workbench_is_ready_to_alert_only_when_every_rate_monitor_has_a_known_un
 
 def test_a_bad_evaluated_at_is_one_monitor_error_and_the_poll_goes_on(env):
     conn, db, status_path, *_ = env
-    good = bridge.Watch("helpfulness", "TW9uaXRvcjo4Okdvb2Q=", FACT)
+    good = bridge.Watch(
+        "helpfulness",
+        "TW9uaXRvcjo4Okdvb2Q=",
+        native_quality.active_spec("helpfulness")["eval_name"],
+    )
     for bad in ("2026-12-08T10:00:00", "not-a-time"):  # naive, never machine local time
         out = bridge.tick(conn, [WATCH, good], fetch=lambda mid, bad=bad: {
-            **_monitor(evaluated=bad if mid == MID else "2026-12-08T10:00:00Z"), "id": mid},
-            resolve=lambda *a: [], control=False, db_path=db, status_path=status_path,
+            **_monitor(evaluated=bad if mid == MID else "2026-12-08T10:00:00Z",
+                       source=FACT if mid == MID else good.fact_eval), "id": mid},
+            control=False, db_path=db, status_path=status_path,
             now=T0)  # fmt: skip
         first, second = out["monitors"]
         assert (first["read"], first["reason"], first["evaluated_at"]) == (
             "error", "ax_evaluated_at_invalid", None)  # fmt: skip
         assert second["action"] in ("opened", "open_unchanged") and out["state"] == "error"
     assert [r[0] for r in conn.execute("SELECT rule FROM incidents")] == ["ax_rate_helpfulness"]
+
+
+def test_native_only_source_contract_rejects_combined_upload_dependency():
+    from feedback_loop import native_quality
+
+    name = native_quality.active_spec("clarification")["eval_name"]
+    native = bridge.Watch("clarification", MID, name)
+    assert bridge.check_source(_monitor(source=name), native, control=False) is None
+    combined = bridge.Watch("clarification", MID, COMBINED)
+    assert (
+        bridge.check_source(_monitor(source=COMBINED), combined, control=False)
+        == "source_mismatch_policy"
+    )
+
+
+def test_tool_monitor_excludes_unknown_and_requires_its_decisive_labels(env):
+    name = native_quality.active_spec("tool_correctness")["eval_name"]
+    watch = bridge.Watch("tool_correctness", MID, name)
+    monitor = _monitor(source=name)
+    assert bridge.check_source(monitor, watch, control=False) is None
+    monitor["primaryMetricWindow"]["filters"][-1]["dimensionValues"].append({"value": "unknown"})
+    out = _tick(env, monitor, 0, watches=(watch,))
+    assert out["state"] == "config_error"
+    assert env[0].execute("SELECT count(*) FROM outbox").fetchone()[0] == 0
+
+
+def test_poll_cli_runs_without_custom_fact_uploads_or_ledger(env, monkeypatch):
+    import ax_monitor_bridge as cli
+
+    conn, db, status_path, *_ = env
+    monkeypatch.setattr(cli, "_key", lambda: "test-only-key")
+    monkeypatch.setattr(cli, "_fetcher", lambda key: lambda mid: _monitor())
+    assert (
+        cli.main(
+            [
+                "--once",
+                "--watch",
+                "clarification=" + MID,
+                "--db",
+                str(db),
+                "--status",
+                str(status_path),
+            ]
+        )
+        == 0
+    )
+    assert conn.execute("SELECT count(*) FROM outbox").fetchone()[0] == 1
+    with pytest.raises(SystemExit):
+        cli.main(["--once", "--repair-handoff"])
+
+
+def test_preview_reads_the_selected_monitor_status_file(env):
+    import workbench_preview
+    from fastapi.testclient import TestClient
+
+    _tick(env, _monitor(), 0)
+    app = workbench_preview.build_app(env[1], "development", False, bridge_status=env[2])
+    view = TestClient(app).get("/ops/state").json()["ax_bridge"]
+    assert view["last_success_at"] == "2026-12-08T10:05:00+00:00"
+    assert view["poll_interval_s"] == 30
+    assert view["monitors"][0]["family"] == "clarification"

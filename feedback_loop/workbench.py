@@ -6,7 +6,8 @@
 - `GET /ops/progress/{turn_id}`: server-sent events from an injected progress adapter, or 501.
 
 A column or table the DB does not have is listed under `unavailable`, never reported as 0.
-Nothing here exposes SQL, file paths, headers, the ASGI scope, turn payloads or email bodies.
+The summary exposes no payloads. The staff evaluation detail route projects selected saved
+content only for privacy-passed requests, never SQL, paths, headers, scope or email bodies.
 The DB does not record whether it holds live or CONTROL data, so the caller must say which.
 """
 
@@ -43,7 +44,8 @@ PLANNED_FAMILIES = {"price_availability": "Price and availability",
 COLUMNS = {
     "turns": ("turn_id", "trace_id", "session_id", "traffic_class", "scenario_id",
               "http_status", "privacy_status", "created_at"),
-    "evaluations": ("turn_id", "family", "evaluator_version", "label", "score", "job_id",
+    "evaluations": ("evaluation_id", "turn_id", "family", "evaluator_version", "label",
+                    "score", "job_id",
                     "coverage_complete", "contract_sha256", "created_at"),
     "incidents": ("incident_id", "rule", "rule_version", "severity", "status", "revision",
                   "occurrence_count", "repair_status", "delivery_status", "pr_url", "opened_at",
@@ -149,7 +151,9 @@ def _findings(conn, unavailable) -> dict[tuple, dict] | None:
         out[(r["turn_id"], r["family"], r["evaluator_version"])] = {
             "created_at": r["created_at"],
             "items": None if not isinstance(items, list) else [  # None: shown as unavailable
-                {k: (_scalar_detail if k == "detail" else _text)(f.get(k)) for k in FINDING_FIELDS}
+                {k: (_scalar_detail if k == "detail" else _text)(
+                    f.get(k) if k != "rule" else f.get("rule") or f.get("category"))
+                 for k in FINDING_FIELDS}
                 for f in items
                 if isinstance(f, dict)
             ],
@@ -253,12 +257,32 @@ def _coverage(turns, evaluations) -> dict | None:
     }
 
 
-def snapshot(db_path: Path, source: str) -> dict:
+def snapshot(db_path: Path, source: str, repair_run: Path | None = None) -> dict:
     unavailable: list[str] = []
     with closing(_connect(db_path)) as conn:
         turns = _read(conn, "turns", unavailable, "created_at")
         evaluations = _read(conn, "evaluations", unavailable, "created_at")
         findings = _findings(conn, unavailable) if evaluations is not None else None
+        from feedback_loop.workbench_explain import security_breakdown
+
+        for evaluation in evaluations or []:
+            if evaluation.get("family") != "security":
+                continue
+            audit = None
+            if turns is not None and "record" in {
+                r["name"] for r in conn.execute("PRAGMA table_info(turns)")
+            }:
+                row = conn.execute(
+                    "SELECT record FROM turns WHERE turn_id=?", (evaluation["turn_id"],)
+                ).fetchone()
+                try:
+                    record = json.loads(row["record"]) if row else {}
+                    audit = record.get("security") if isinstance(record, dict) else None
+                except (ValueError, TypeError):
+                    pass
+            evaluation["security_breakdown"] = security_breakdown(
+                audit, evaluation.get("native_outcome")
+            )
         incidents = _read(conn, "incidents", unavailable, "opened_at")
         occurrences = _read(conn, "occurrences", unavailable, "created_at")
         jobs = _read(conn, "jobs", unavailable, "created_at")
@@ -275,6 +299,7 @@ def snapshot(db_path: Path, source: str) -> dict:
             else {}
         )
     from feedback_loop import incident_status
+    from feedback_loop.workbench_explain import repair_progress
 
     current_ci = {}
     for a in attempts or []:
@@ -282,6 +307,7 @@ def snapshot(db_path: Path, source: str) -> dict:
             conn_validation = json.loads(validations.get(a["job_id"]) or "{}")
         except (TypeError, ValueError):
             conn_validation = {}
+        a["repair_progress"] = repair_progress(a, conn_validation, repair_run)
         picked = incident_status.current(conn_validation.get("ci_receipts", []))
         if picked is not None:
             previous = current_ci.get(a["incident_id"])
@@ -290,6 +316,11 @@ def snapshot(db_path: Path, source: str) -> dict:
 
     turn_by_id = {t["turn_id"]: t for t in turns or []}
     for e in evaluations or []:
+        e["explanation_url"] = (
+            "/ops/evaluations/" + e["evaluation_id"]
+            if UUID.fullmatch(e.get("evaluation_id") or "")
+            else None
+        )
         e["turn"] = turn_by_id.get(e["turn_id"])
         key = (e["turn_id"], e["family"], e.get("evaluator_version"))
         row = None if findings is None else findings.get(key)
@@ -325,19 +356,25 @@ def snapshot(db_path: Path, source: str) -> dict:
                 job["incident_id"] = linked.pop()
         elif attempt:
             job.update(
-                validation_state=attempt.get("validation_state"), outcome=attempt.get("outcome")
+                validation_state=attempt.get("validation_state"),
+                outcome=attempt.get("outcome"),
+                repair_progress=attempt.get("repair_progress"),
             )
         job.setdefault("turn_id", None)
         job.setdefault("session_id", None)
         job.setdefault("trace_id", None)
+    from feedback_loop.workbench_explain import run_summary, timeline
+
     for incident in incidents or []:
         incident["current_ci"] = current_ci.get(incident["incident_id"])
+        incident["timeline"] = timeline(incident, evaluations, jobs, outbox, validations)
     ci_recorded = any(a.get("ci_run_id") for a in attempts or []) or any(
         c.get("run_id") for c in current_ci.values()
     )
     return {
         "version": VERSION,
         "source": source,
+        "run_summary": run_summary(turns, evaluations, usage, source),
         "generated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         # Trusted CI results exist only where the repair lane recorded a dispatched run.
         "unavailable": unavailable + ([] if ci_recorded else ["ci_runs"]),
@@ -352,7 +389,7 @@ def snapshot(db_path: Path, source: str) -> dict:
     }
 
 
-# `config_error`: a monitor is missing or not pointed at the canonical fact (not green, and
+# `config_error`: a monitor is missing or not pointed at the pinned native judge (not green, and
 # distinct from `error`, AX unreachable).
 BRIDGE_STATES = ("not_configured", "not_started", "checking", "connected", "error", "config_error")
 RATE_MONITORS = ("clarification", "tool_correctness", "helpfulness")
@@ -530,6 +567,7 @@ def make_router(
     progress_label: Literal["integrated", "fixture"] = "integrated",
     bridge: Callable[[], dict] | None = None,
     status_refresh: Callable[[], dict] | None = None,
+    repair_run: Path | None = None,
 ) -> APIRouter:
     """`progress(turn_id)` yields dicts with `event` (one of PROGRESS_EVENTS), `at` and
     optionally `tool`, emitted by real wrapper hooks. A fixture adapter must say so."""
@@ -568,7 +606,7 @@ def make_router(
                     "Incident status could not be refreshed. Saved observations may be stale."
                 )
         try:
-            body = snapshot(db_path, source)
+            body = snapshot(db_path, source, repair_run)
         except sqlite3.Error as exc:  # missing or unreadable DB: say so, never an empty state
             return JSONResponse(
                 {"version": VERSION, "source": source, "error": f"database unreadable "
@@ -587,6 +625,21 @@ def make_router(
                         "reasons": ["github_refresh_failed"],
                     }
         return JSONResponse(body, headers=headers)
+
+    @router.get("/evaluations/{evaluation_id}")
+    def evaluation_detail(evaluation_id: str):
+        from feedback_loop.workbench_explain import explanation
+
+        if not UUID.fullmatch(evaluation_id):
+            raise HTTPException(422, "evaluation_id must be a lowercase UUID.")
+        try:
+            with closing(_connect(db_path)) as conn:
+                detail = explanation(conn, evaluation_id)
+        except sqlite3.Error:
+            raise HTTPException(503, "Saved evaluation evidence is unavailable.") from None
+        if detail is None:
+            raise HTTPException(404, "Evaluation not found in the selected database.")
+        return JSONResponse(detail, headers=headers)
 
     @router.get("/progress/{turn_id}")
     async def events(turn_id: str):
