@@ -277,7 +277,7 @@ function currentCI(ci, repairStatus) {
       el("dt", {}, "Target example"), el("dd", {}, `${ci.target_case}: original `
         + `${ci.base_passes}/${ci.base_repeats} passed → proposed fix `
         + `${ci.candidate_passes}/${ci.candidate_repeats} passed`),
-      el("dt", {}, "Evaluation coverage"), el("dd", {}, `${ci.cases_graded} cases; `
+      el("dt", {}, "Evaluation coverage"), el("dd", {}, demoGradingScope(ci.suite), `${ci.cases_graded} cases; `
         + (ci.coverage_complete ? "complete on both versions" : "incomplete")
         + (ci.no_regressions ? ". No case lost passes." : ". At least one case had fewer recorded passes.")),
       el("dt", {}, "Unit tests"), el("dd", {}, ci.unit_status || "unavailable"),
@@ -526,6 +526,12 @@ function repairStageTitle(progress) {
   return progress.verdict ? "Local grade: " + localGradeLabel(progress) : progress.title;
 }
 
+function demoGradingScope(suite) {
+  return suite === "demo_acceptance_v1"
+    ? el("p", { class: "muted" }, "Demo acceptance covers 12 single-turn scenarios run three times each. The separate multi-turn flight and hotel pricing case is outside this gate.")
+    : null;
+}
+
 function gradingCounts(progress) {
   const counts = progress.grade_summary;
   if (!Number.isInteger(counts?.cases)) return null;
@@ -551,8 +557,11 @@ function repairProgress(incident) {
       el("li", {}, "Full evaluation: ", progress.evaluation,
         progress.started_at ? el("span", {}, " (started ", ts(progress.started_at), ")") : null),
       el("li", {}, "Local grade: ", localGradeLabel(progress),
-        gradingCounts(progress)),
-      el("li", {}, "GitHub CI: ", progress.github)),
+        gradingCounts(progress), demoGradingScope(progress.grade_summary?.suite)),
+      el("li", {}, "GitHub CI: ", progress.github),
+      incident.pr_url && !incident.current_ci
+        ? el("li", {}, safeEvidenceLink(incident.pr_url, "Open this incident’s repair PR"))
+        : null),
     progress.workflow?.state !== "preliminary" ? el("p", { class: "muted" },
       "Coordinator workflow: ", progress.workflow?.state || "not recorded", ". ",
       progress.workflow?.description || "") : null,

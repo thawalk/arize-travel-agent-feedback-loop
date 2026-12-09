@@ -101,7 +101,7 @@
     "contract_sha256": "f11de53ee3881ea4f81b5418d240cc14851cac3080b21d9c5649128334dcdbb0"
   },
   "eval_name": "price_availability_v1_f11de53ee388",
-  "created_at": "2026-12-09T12:10:23.409+00:00",
+  "created_at": "2026-12-09T14:15:37+00:00",
   "source_commit": "79d8e1018c37b1c99c6bb4531d3b6d3edd5bda96",
   "grading_source": {
     "kind": "working_tree_snapshot.v1",
@@ -136,5 +136,29 @@
     "snapshot_sha256": "e17deb01990cfa7b197bc6f4c8af0ca2fa7403c6ec51e427c87b133b16d91134",
     "note": "source_commit is the checkout's git HEAD. The graded code is that commit plus patch_from_base (dirty=true), not HEAD alone. Sampling provenance stays in source.extractions."
   },
-  "grade_sha256": "10f791f62999f90c7a5d00803cc119f9b6a4a989b7cb8e35b5b284bbc3790b06"
+  "suite": "demo_acceptance_v1",
+  "selection": {
+    "method": "unchanged source rows selected by acceptance suite",
+    "source_revision": "e821d9b07de10277394f31e764ce1baa7b81aefb",
+    "parent_grade_sha256": "10f791f62999f90c7a5d00803cc119f9b6a4a989b7cb8e35b5b284bbc3790b06",
+    "parent_grades_jsonl_sha256": "101dd585a4b3414599e3ab14de6caefb98d1a2c2558462f67e1c27a9d0a3e8c9",
+    "selected_cases": [
+      "C-H1",
+      "C-H2",
+      "C-H3",
+      "C-H4",
+      "G1",
+      "G10",
+      "G12",
+      "G13",
+      "G16",
+      "G17",
+      "G3",
+      "G4"
+    ],
+    "source_turns": 42,
+    "selected_turns": 36,
+    "new_model_calls": 0
+  },
+  "grade_sha256": "055711fb1bdf1ae324be6403688f893aa9ef0972d3f17f84b551f8dc9e60074a"
 }

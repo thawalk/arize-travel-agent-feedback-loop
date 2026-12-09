@@ -344,6 +344,13 @@ def pr_body(
     coverage_text = (
         f"{cases} cases represented, baseline {complete('base')}, candidate {complete('candidate')}"
     )
+    if summary.get("suite") == "demo_acceptance_v1":
+        coverage_text = (
+            "Demo acceptance suite: 12 single-turn scenarios, three repeats each "
+            "(36 planned answers). "
+            "The separate multi-turn flight and hotel pricing case is outside this gate. "
+            + coverage_text
+        )
     if "inconclusive" in summary:
         coverage_text += f". Inconclusive candidate repeats: {summary['inconclusive']}"
 

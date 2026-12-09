@@ -36,6 +36,12 @@ def grade_summary(body):
     else:
         result = "Blocked" if reasons else None
     summary = {"result": result}
+    inventory = body.get("inventory") or {}
+    if (
+        body.get("grade_version") == "candidate_grade.v3"
+        and inventory.get("suite") == "demo_acceptance_v1"
+    ):
+        summary["suite"] = "demo_acceptance_v1"
     cases = body.get("per_case") or {}
     planned = (body.get("inventory") or {}).get("cases") or {}
     if not cases or cases.keys() != planned.keys():

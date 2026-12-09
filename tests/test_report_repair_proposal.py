@@ -409,3 +409,28 @@ def test_mixed_reasons_include_both_incomplete_coverage_and_the_other_obstacle(r
     assert "blocked_for_more_than_inconclusive_coverage" in rrp.eligibility(
         v, cg.repair_view(v), RUN
     )
+
+
+def test_demo_scope_counts_the_12_single_turn_cases_and_preserves_historical_reports():
+    cases = cg.inventory()
+    assert "G8" not in cases
+    assert len(cases) == 12 and sum(v["turns"] for v in cases.values()) == 12
+    scope = {"suite": "demo_acceptance_v1", "cases": cases, "repeats": 3}
+    active = verdict(
+        grade_version="candidate_grade.v3",
+        verdict="ACCEPT",
+        blocking_reasons=[],
+        inventory=scope,
+        per_case={case: row(0, 3) for case in cases},
+        coverage={
+            "cases_graded": 12,
+            "cases_planned": 12,
+            "base_complete": True,
+            "candidate_complete": True,
+        },
+    )
+    body = rrp.pr_body(active, RUN, CAND, BASE, fresh_execution=True)
+    assert "12 single-turn scenarios" in body and "36 planned answers" in body
+    assert "multi-turn flight and hotel pricing" in body and "G8" not in body
+    assert "fresh candidate conversations" in body
+    assert "12 single-turn scenarios" not in rrp.pr_body(verdict(), RUN, CAND, BASE)

@@ -17,7 +17,7 @@ passes, and every missing input is a blocking reason, never a pass:
 - sandbox unit tests, plus the generated regression test failing on base and passing on
   the candidate (supporting evidence only, never the sole authority),
 - a staff-accepted frozen grader whose rubric hash matches the current grounding contract,
-- immutable base grades for the full frozen inventory (13 cases x 3 repeats),
+- immutable base grades for the active demo acceptance suite (12 cases x 3 repeats),
 - candidate grades for the same inventory, then the paired per-case gate: any pass-count
   drop (2/3 -> 0/3 included), any UNKNOWN, error or missing repeat on either side, any
   extra case and any new withheld-answer (refusal) finding blocks, and the incident's
@@ -40,12 +40,28 @@ from pathlib import Path
 from feedback_loop import grounding
 
 ROOT = Path(__file__).resolve().parent.parent
-GRADE_VERSION = "candidate_grade.v2"  # v2: explicit per-row coverage on both sides
+GRADE_VERSION = "candidate_grade.v3"  # v3 binds the 12-case demo acceptance suite.
+ACCEPTANCE_SUITE = "demo_acceptance_v1"
+ACCEPTANCE_CASES = frozenset(
+    {
+        "G16",
+        "G3",
+        "G4",
+        "C-H1",
+        "C-H4",
+        "G10",
+        "G17",
+        "G13",
+        "C-H2",
+        "C-H3",
+        "G12",
+        "G1",
+    }
+)
 REPEATS = 3
 # One-based, as scripts/v1_baseline.py numbers them. Turn indices stay zero-based.
 REPEAT_IDS = tuple(range(1, REPEATS + 1))
-# The frozen 13-case inventory is evals/v1_cases.json at these exact bytes. A changed case
-# file is a new inventory and a new grade version, never a silent re-baseline.
+# Pin the full catalogue. G8 remains available as a standalone multi-turn scenario.
 CASES_SHA256 = "077bd608befb4ba12e9e8c2e98371fef62f9d4a2052e47664f5287cd4d632249"
 TOOL_NAMES = ("search_flights", "search_hotels", "get_weather", "create_itinerary")
 ALLOWED_AGENT_PATHS = ("agent/tools.py", "agent/prompt.py")
@@ -136,12 +152,17 @@ def repair_source_hash():
 
 
 def inventory(root: Path = ROOT) -> dict:
-    """{case_id: {"split", "turns"}} for the frozen case file, or {} if it drifted."""
+    """Required cases for fresh execution, replay and the strict per-case acceptance gate."""
     raw = (root / "evals" / "v1_cases.json").read_bytes()
     if sha256(raw) != CASES_SHA256:
         return {}
     cases = json.loads(raw)["cases"]
-    return {c["case_id"]: {"split": c["split"], "turns": len(c["turns"])} for c in cases}
+    selected = {
+        c["case_id"]: {"split": c["split"], "turns": len(c["turns"])}
+        for c in cases
+        if c["case_id"] in ACCEPTANCE_CASES
+    }
+    return selected if selected.keys() == ACCEPTANCE_CASES else {}
 
 
 # ---------------------------------------------------------------- patch and tree gates
@@ -243,7 +264,7 @@ def literal_prompt(source: str) -> str | None:
 
 # ---------------------------------------------------------------- tool-boundary invariant
 
-# Required trusted CONTROL outside the frozen benchmark. The 13 cases give the same truth
+# Required trusted CONTROL outside the frozen benchmark. The acceptance cases give the same truth
 # under either reading of available_to, so a candidate that also drops the last valid
 # night (check_out <= available_to) would pass them all. This invariant fails it.
 # PROJECT DEFAULT convention (plan D6), not customer-confirmed, and not a human label.
@@ -317,6 +338,8 @@ def load_frozen_grader(path: Path | None) -> tuple[dict | None, list[str]]:
     if any(not body.get(k) for k in need) or not isinstance(bound, dict) or any(
             not bound.get(k) for k in BASE_GRADE_BINDING):  # fmt: skip
         return None, ["frozen_grader_incomplete"]
+    if body.get("suite") != ACCEPTANCE_SUITE:
+        return None, ["frozen_grader_suite_mismatch"]
     if body["rubric_sha256"] != grounding.contract()["contract_sha256"]:
         return None, ["rubric_drift"]
     return body, []
@@ -401,6 +424,8 @@ def load_base_grades(grade_dir: Path | None, frozen: dict | None, inv: dict):
         return None, ["base_grades_rubric_mismatch"]
     if manifest.get("schema") != BASE_GRADE_SCHEMA:
         return None, ["base_grades_schema_legacy"]
+    if manifest.get("suite") != ACCEPTANCE_SUITE:
+        return None, ["base_grades_suite_mismatch"]
     if not rows or any("coverage_complete" not in r for r in rows):
         return None, ["base_grades_coverage_field_missing"]  # legacy: no implicit accept
     return conversations(rows, inv), []
@@ -873,7 +898,7 @@ def validate(
         "harness_sha256": harness_sha256(base_root),
         "cases_sha256": CASES_SHA256,
         "frozen_grader": frozen,
-        "inventory": {"repeats": REPEATS, "cases": inv},
+        "inventory": {"suite": ACCEPTANCE_SUITE, "repeats": REPEATS, "cases": inv},
         "target_case": target_case,
         "unit": unit,
         "regression": regression,

@@ -212,6 +212,8 @@ def repair_progress(attempt, validation, run_dir=None):
         stored = host.get("summary") or {}
         if stored.get("result") in ("Passed", "Failed", "Inconclusive", "Blocked"):
             summary = {"result": stored["result"]}
+            if stored.get("suite") == "demo_acceptance_v1":
+                summary["suite"] = "demo_acceptance_v1"
             for key in (
                 "cases",
                 "passes",

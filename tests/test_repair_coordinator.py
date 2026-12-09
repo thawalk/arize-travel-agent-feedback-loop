@@ -201,7 +201,7 @@ def test_one_due_job_runs_investigate_grade_commit_and_one_dispatch(loop):
 def test_coverage_only_local_block_can_request_fresh_ci(loop, unit_status, dispatched):
     loop["calls"]["grade_overrides"] = {
         "verdict": "BLOCKED",
-        "blocking_reasons": ["inconclusive:G8"],
+        "blocking_reasons": ["inconclusive:G13"],
         "eligible_for_fresh_ci": True,
         "unit": {"status": unit_status},
         "regression": {"base": "failed", "candidate": "passed"},

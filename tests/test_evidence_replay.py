@@ -106,10 +106,11 @@ def source(tmp_path):
 def source_verdict(base, patch):
     return cg.seal({
         "kind": "candidate_verdict", "grade_version": cg.GRADE_VERSION, "verdict": "BLOCKED",
-        "blocking_reasons": ["inconclusive:G8"], "incident_id": "I-0001", "base_sha": base,
+        "blocking_reasons": ["inconclusive:G13"], "incident_id": "I-0001", "base_sha": base,
         "patch_sha256": cg.sha256(patch), "harness_sha256": "0" * 64,
         "cases_sha256": cg.CASES_SHA256, "frozen_grader": {"rubric_sha256": "old"},
-        "inventory": {"repeats": 3, "cases": INV}, "target_case": "G16",
+        "inventory": {"suite": "demo_acceptance_v1", "repeats": 3, "cases": INV},
+        "target_case": "G16",
         "unit": {"status": "passed"}, "regression": {"base": "failed", "candidate": "passed"},
         "invariants": {"status": "passed"}, "per_case": {}, "coverage": {},
         "usage": [{"model": "claude-haiku-4-5-20251001", "input_tokens": 1}], "staff_detail": [],
@@ -210,8 +211,8 @@ def test_replay_regrades_the_same_turns_with_zero_calls_and_records_provenance(
     assert p["source_run_id"] == RUN and p["source_candidate_sha"] == source[2]
     assert p["source_verdict_sha256"] == src_verdict["verdict_sha256"]
     assert p["source_agent_usage"] == src_verdict["usage"] and p["new_model_calls"] == 0
-    assert p["evidence_turns"] == 42 and p["revalidation_status_changes"] == []
-    assert len(p["source_extractor_receipts"]) == 42 and p["restored_replies"] == []
+    assert p["evidence_turns"] == 36 and p["revalidation_status_changes"] == []
+    assert len(p["source_extractor_receipts"]) == 36 and p["restored_replies"] == []
     assert grade_candidate.statuses(verdict) == {"unit": "success", "gate": "success"}
     assert no_provider == [] and (cg.sha256(zip_bytes), src_verdict) == before
     # A fresh verdict keeps its exact shape: no mode or provenance key.

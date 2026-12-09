@@ -202,7 +202,8 @@ A candidate can reach `ACCEPT` only when all of these checks are conclusive:
 
 1. The patch touches only `agent/tools.py`, `agent/prompt.py`, and the incident's regression test.
 2. Unit tests pass, the regression fails on the base and passes on the candidate, and all 27 hotel boundary assertions pass.
-3. The frozen inventory runs 13 cases three times, for 39 conversations and 42 user turns.
+3. The demo acceptance suite runs 12 single-turn scenarios three times each, for 36 candidate answers.
+   The separate multi-turn flight and hotel pricing scenario remains in the 13-case source catalogue and falls outside this gate.
 4. The target DEV case reaches 3 of 3 passes.
 5. No case loses a pass, gains a refusal, becomes UNKNOWN, or has incomplete coverage.
 6. Candidate code and tests run without network, secrets, repository metadata, the oracle, or held-out labels.

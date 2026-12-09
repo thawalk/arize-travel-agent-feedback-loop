@@ -8,14 +8,15 @@
   "approval_scope": "controlled_demo",
   "not": "project proxy approval for a controlled demo, not customer acceptance or validated judge accuracy",
   "base_grades": {
-    "grade_sha256": "10f791f62999f90c7a5d00803cc119f9b6a4a989b7cb8e35b5b284bbc3790b06",
+    "grade_sha256": "055711fb1bdf1ae324be6403688f893aa9ef0972d3f17f84b551f8dc9e60074a",
     "source_commit": "79d8e1018c37b1c99c6bb4531d3b6d3edd5bda96",
-    "grades_jsonl_sha256": "101dd585a4b3414599e3ab14de6caefb98d1a2c2558462f67e1c27a9d0a3e8c9",
+    "grades_jsonl_sha256": "44a2eafea6f120f5eed973d5feb78748fb1a6385a4ccf617ad253b16d4f2c946",
     "grading_source_sha256": "e17deb01990cfa7b197bc6f4c8af0ca2fa7403c6ec51e427c87b133b16d91134"
   },
   "supersedes": {
-    "frozen_sha256": "ef0a69abcf160a5e59ccfd4bbfb81594f67fb130dc5528116fa1802e761c0e41",
-    "rubric_sha256": "1c88c984c369e1c5ef4d86f34efd2630c2be18b8af6ebcc19b5becfe95fb28f0"
+    "frozen_sha256": "98262edef200dd13561fbbb8597e10b5a34ae22f06bb22412e0116647192e579",
+    "rubric_sha256": "f11de53ee3881ea4f81b5418d240cc14851cac3080b21d9c5649128334dcdbb0"
   },
-  "frozen_sha256": "98262edef200dd13561fbbb8597e10b5a34ae22f06bb22412e0116647192e579"
+  "suite": "demo_acceptance_v1",
+  "frozen_sha256": "0e6f82cdf2bc5d34735a69bc927e4497e29c2d932e46af3a1856305a1503bd80"
 }

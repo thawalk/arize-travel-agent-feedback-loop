@@ -76,9 +76,11 @@ def test_ci_retry_only_for_fully_observed_uncertainty():
     assert not cg.coverage_only_ci_retry(["inconclusive:F"], base, rows, inv)
 
 
-def test_frozen_inventory_is_13_cases_14_turns():
-    assert len(INV) == 13 and sum(v["turns"] for v in INV.values()) == 14
-    assert INV["G8"] == {"split": "held_out", "turns": 2}
+def test_active_acceptance_suite_and_separate_multiturn_case():
+    catalog = {c["case_id"]: c for c in grounding.oracle.CASES["cases"]}
+    assert set(INV) == set(catalog) - {"G8"}
+    assert len(INV) == 12 and sum(v["turns"] for v in INV.values()) * cg.REPEATS == 36
+    assert catalog["G8"]["split"] == "held_out" and len(catalog["G8"]["turns"]) == 2
 
 
 @pytest.mark.parametrize(
@@ -214,6 +216,7 @@ def test_candidate_runner_runs_repeats_1_to_3_never_0(monkeypatch):
         lambda reply, users, *_: grounding.Extraction("ok"), INV,
     )  # fmt: skip
     assert {r["repeat"] for r in staff} == {1, 2, 3}
+    assert len(staff) == 36 and all(r["case_id"] != "G8" for r in staff)
     assert all(sorted(v) == [1, 2, 3] for v in convs.values())
     assert cg.paired_gate(convs, convs, INV, "G3")["reasons"] == []
 
@@ -265,7 +268,7 @@ def freeze(frozen):
     grader, grades = frozen
     manifest = json.loads((grades / "grade.json").read_text())
     grader.write_text(json.dumps(cg.seal({
-        "kind": "frozen_grader", "grader_version": "CONTROL",
+        "kind": "frozen_grader", "grader_version": "CONTROL", "suite": cg.ACCEPTANCE_SUITE,
         "rubric_sha256": grounding.contract()["contract_sha256"],
         "provider": "anthropic", "agent_model": "claude-haiku-4-5", "accepted_by": "CONTROL",
         "base_grades": {"grade_sha256": manifest["grade_sha256"], "source_commit": "CONTROL",
@@ -279,7 +282,8 @@ def frozen(tmp_path):
     grades = tmp_path / "base_grades"
     grades.mkdir()
     (grades / "grade.json").write_text(json.dumps(cg.seal(
-        {"kind": "grade", "schema": "grade.v2", "judge": {"contract_sha256": rubric},
+        {"kind": "grade", "schema": "grade.v2", "suite": cg.ACCEPTANCE_SUITE,
+         "judge": {"contract_sha256": rubric},
          "source_commit": "CONTROL"}, "grade_sha256")))  # fmt: skip
     rows = base_rows(rubric)
     (grades / "grades.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
@@ -329,6 +333,8 @@ def run(frozen, monkeypatch, labels, patch=GOOD_PATCH, sandbox=None):
 def test_control_good_candidate_is_accepted(frozen, monkeypatch):
     verdict = run(frozen, monkeypatch, lambda c: "PASS")
     assert verdict["verdict"] == "ACCEPT", verdict["blocking_reasons"]
+    assert verdict["inventory"]["suite"] == cg.ACCEPTANCE_SUITE
+    assert len(verdict["staff_detail"]) == 36
     assert verdict["per_case"]["G16"] == {
         "base": {"passes": 0, "repeats": 3, "inconclusive": 0, "withheld": 0},
         "candidate": {"passes": 3, "repeats": 3, "inconclusive": 0, "withheld": 0},
@@ -557,6 +563,25 @@ def test_legacy_base_grades_without_coverage_field_are_refused(frozen):
     assert cg.load_base_grades(frozen[1], grader, INV)[1] == ["base_grades_schema_legacy"]
 
 
+def test_another_sealed_suite_is_refused_before_grading(frozen):
+    grader_path, grades_dir = frozen
+    grader_data = json.loads(grader_path.read_text())
+    del grader_data["frozen_sha256"]
+    grader_data["suite"] = "another_suite"
+    grader_path.write_text(json.dumps(cg.seal(grader_data, "frozen_sha256")))
+    assert cg.load_frozen_grader(grader_path) == (None, ["frozen_grader_suite_mismatch"])
+
+    grade_path = grades_dir / "grade.json"
+    scoped = json.loads(grade_path.read_text())
+    del scoped["grade_sha256"]
+    scoped["suite"] = "another_suite"
+    grade_path.write_text(json.dumps(cg.seal(scoped, "grade_sha256")))
+    freeze(frozen)
+    grader, why = cg.load_frozen_grader(grader_path)
+    assert why == []
+    assert cg.load_base_grades(grades_dir, grader, INV) == (None, ["base_grades_suite_mismatch"])
+
+
 def test_base_grades_must_be_the_frozen_baseline(frozen):
     """Rows edited without a staff re-freeze, or another baseline with the same rubric,
     block before any comparison. The real frozen baseline loads complete."""
@@ -566,14 +591,15 @@ def test_base_grades_must_be_the_frozen_baseline(frozen):
     assert cg.load_base_grades(frozen[1], grader, INV)[1] == ["base_grades_not_frozen_baseline"]
     write_base(frozen, base_rows(rubric), refreeze=False)  # rows back as frozen
     (frozen[1] / "grade.json").write_text(json.dumps(cg.seal(  # another sealed baseline
-        {"kind": "grade", "schema": "grade.v2", "judge": {"contract_sha256": rubric},
+        {"kind": "grade", "schema": "grade.v2", "suite": cg.ACCEPTANCE_SUITE,
+         "judge": {"contract_sha256": rubric},
          "source_commit": "OTHER"}, "grade_sha256")))  # fmt: skip
     assert cg.load_base_grades(frozen[1], grader, INV)[1] == ["base_grades_not_frozen_baseline"]
     real = cg.ROOT / "evals" / "frozen"
     grader, why = cg.load_frozen_grader(real / "grader.json")
     base, why2 = cg.load_base_grades(real / "base_grades", grader, cg.inventory())
     labels = [r["label"] for c in base.values() for r in c.values()]
-    assert (why, why2, len(base), len(labels)) == ([], [], 13, 39)
+    assert (why, why2, len(base), len(labels)) == ([], [], 12, 36)
     assert all(x in ("PASS", "FAIL") for x in labels)
 
 

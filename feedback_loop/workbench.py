@@ -538,13 +538,15 @@ def load_ci_result(path: Path, db_path: Path) -> dict:
     coverage = verdict.get("coverage", {})
     from feedback_loop.grade_display import grade_summary
 
+    grade = grade_summary(verdict)
     no_regressions = all(
         p["candidate"]["passes"] >= p["base"]["passes"] for p in verdict["per_case"].values()
     )
     return {
         "incident_id": verdict["incident_id"],
         "verdict": view["verdict"],
-        "grading_result": grade_summary(verdict)["result"],
+        "grading_result": grade["result"],
+        **({"suite": grade["suite"]} if "suite" in grade else {}),
         "mode": verdict.get("mode"),
         "target_case": target,
         "base_passes": pair["base"]["passes"],
