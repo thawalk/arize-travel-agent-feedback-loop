@@ -26,7 +26,7 @@ const missing = (key) => state.unavailable.includes(key);
 const na = (text) => el("span", { class: "na" }, text || "unavailable");
 const LABELS = {
   unavailable_offered: "Unavailable option recommended", candidate_blocked: "Fix blocked by validation",
-  host_grade_blocked: "Repair workflow blocked", host_grade_accepted: "Local grade accepted · not published",
+  host_grade_blocked: "Local grade did not accept the fix", host_grade_accepted: "Local grade accepted · not published",
   candidate_rejected: "Fix rejected", attempt_running: "Repair in progress",
   attempt_failed: "Repair attempt failed", needs_human: "Human review needed",
   received: "Request received", llm_call_started: "Agent is calling the model",
@@ -163,6 +163,11 @@ function repairAttempts(list) {
       !a.repair_progress?.preliminary && a.validation_state === "BLOCKED" ? el("p", { class: "muted" },
         "This recorded check could not accept the fix. See its reasons below.") : null,
       !a.repair_progress?.preliminary ? cell("repair_attempts", a, "validation_reasons", reasons) : null),
+    ...(a.repair_progress?.verdict ? [
+      el("dt", {}, "Full local grade"), el("dd", {}, localGradeLabel(a.repair_progress), gradingCounts(a.repair_progress),
+        el("details", {}, el("summary", {}, "Recorded machine verdict"), a.repair_progress.verdict)),
+    ] : []),
+    el("dt", {}, "GitHub CI"), el("dd", {}, a.repair_progress?.github || "No dispatch recorded"),
     el("dt", {}, "Validation fingerprint (CI verdict)"), el("dd", {},
       cell("repair_attempts", a, "ci_verdict_sha256", copyable)),
     el("dt", {}, "Limitations of this assessment"), el("dd", {},
@@ -200,8 +205,11 @@ function currentFixStatus(ci) {
   const blocked = classification === "blocked";
   // A sealed CI BLOCKED bound to this run and candidate. Never green, never "not verified".
   let label = { stale: "CI result needs rechecking", unverified: "CI result not verified",
-    read_failed: "Could not refresh CI status", blocked: "CI blocked · fix not accepted" }[
+    read_failed: "Could not refresh CI status", blocked: "Fix not accepted · grading reason unavailable" }[
     ci.stale ? "stale" : ci.ci_status] || "CI status unavailable";
+  if (blocked && ["Failed", "Inconclusive", "Blocked"].includes(ci.grading_result)) {
+    label = "CI grade: " + ci.grading_result;
+  }
   if (accepted) {
     label = ci.pr_state === "merged" ? "CI passed · PR merged; deployment not verified"
       : ci.pr_state === "closed" ? "CI passed · PR closed"
@@ -224,6 +232,9 @@ function incidentFixStatus(incident) {
   const progress = (incident.repair_attempts || []).at(-1)?.repair_progress;
   // Only the original preliminary gate is a placeholder. Later workflow states
   // remain authoritative even when local grading accepted the patch.
+  if (progress?.grade_summary?.result && ["candidate_blocked", "host_grade_blocked"].includes(incident.repair_status)) {
+    return el("span", { class: "badge" }, "Local grade: ", progress.grade_summary.result);
+  }
   if (progress?.preliminary && incident.repair_status === "candidate_blocked") {
     const workflow = progress.workflow || {};
     const text = workflow.state === "preliminary" ? progress.title
@@ -260,13 +271,15 @@ function currentCI(ci, repairStatus) {
       el("dt", {}, "Last checked (UTC)"), el("dd", {}, ci.observed_at ? ts(ci.observed_at)
         : na("No observation time recorded")),
       el("dt", {}, accepted ? "Accepted grading result" : "Recorded grading result"),
-      el("dd", {}, ci.verdict || "unavailable", accepted || blocked ? "" : " (not verified as current)"),
+      el("dd", {}, ci.grading_result || (ci.verdict === "BLOCKED" ? "Fix not accepted · grading reason unavailable"
+        : ci.verdict === "ACCEPT" ? "Passed" : "Unavailable"), accepted || blocked ? "" : " (not verified as current)",
+        ci.verdict ? el("details", {}, el("summary", {}, "Recorded machine verdict"), ci.verdict) : null),
       el("dt", {}, "Target example"), el("dd", {}, `${ci.target_case}: original `
         + `${ci.base_passes}/${ci.base_repeats} passed → proposed fix `
         + `${ci.candidate_passes}/${ci.candidate_repeats} passed`),
       el("dt", {}, "Evaluation coverage"), el("dd", {}, `${ci.cases_graded} cases; `
         + (ci.coverage_complete ? "complete on both versions" : "incomplete")
-        + (ci.no_regressions ? "; no regressions recorded" : "; regressions recorded")),
+        + (ci.no_regressions ? ". No case lost passes." : ". At least one case had fewer recorded passes.")),
       el("dt", {}, "Unit tests"), el("dd", {}, ci.unit_status || "unavailable"),
       el("dt", {}, "Run type"), el("dd", {}, ci.mode === "cached_evidence"
         ? "Regrade of previously captured answers with fresh code checks, not a fresh agent run."
@@ -299,28 +312,43 @@ function safeEvidenceLink(url, text) {
   return el("a", { href: url, rel: "noopener noreferrer" }, text);
 }
 
-function runSummary(summary) {
+function runSummary(summary, coverage) {
   if (!summary) return na("Run summary is not available from this server.");
   const count = (value, name) => el("div", { class: "run-count" },
     el("strong", {}, value === null || value === undefined ? "unavailable" : value),
     el("span", {}, name));
+  const current = {};
+  for (const family of coverage?.families || []) {
+    for (const [label, n] of Object.entries(family.labels)) current[label] = (current[label] || 0) + n;
+  }
   return [
     el("div", { class: "run-heading" }, el("div", {},
       el("p", { class: "eyebrow" }, "SELECTED DATABASE"),
       el("h2", {}, summary.title || "Recorded run")),
       el("span", { class: "badge" }, { live: "Recorded live requests", control: "CONTROL", development: "Development" }[summary.source] || summary.source || "Source unavailable")),
     el("div", { class: "run-counts" }, count(summary.requests, "user requests"),
-      count(summary.conversations, "conversations"), count(summary.evaluations, "evaluation results")),
+      count(summary.conversations, "conversations"), count(summary.evaluations, "recorded evaluations, including history")),
     el("div", { class: "run-labels" },
-      Object.entries(summary.label_counts || {}).map(([label, n]) => el("span", {}, pill(label), ` ${n}`))),
+      coverage ? "Current checks " : "Current checks unavailable",
+      Object.entries(current).map(([label, n]) => el("span", {}, pill(label), ` ${n}`))),
     el("p", { class: "muted" }, "Recorded requests: ", summary.start_at ? ts(summary.start_at) : "start unavailable",
       summary.end_at && summary.end_at !== summary.start_at ? el("span", {}, " to ", ts(summary.end_at)) : "",
       ". Times are UTC."),
     el("p", { class: "muted" }, "Test scenarios: ", (summary.scenario_ids || []).join(", ") || "not recorded",
       ". Agent models: ", (summary.agent_models || []).join(", ") || "not recorded"),
-    el("p", { class: "scope-note" }, "These counts cover this database only. One answer can have several evaluations. "
+    el("p", { class: "scope-note" }, "One request can have several checks. Earlier security judgments are kept in the incident history. "
       + "CI comparisons are separate recorded checkpoints, with fresh runs and saved-evidence regrades labelled below."),
   ];
+}
+
+function inspectEvaluation(id, family) {
+  const card = document.getElementById(`evaluation-${id}-${family}`);
+  if (!card) return;
+  document.querySelectorAll(".evaluation-card.is-focused").forEach((node) => node.classList.remove("is-focused"));
+  card.classList.add("is-focused");
+  card.querySelector(".evaluation-explanation").open = true;
+  card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: "start" });
 }
 
 function jumpToRequest(turnId) {
@@ -336,18 +364,41 @@ function incidentTimeline(incident) {
     ? incident.timeline.filter((event) => event.kind !== "detected") : [];
   if (!events.length) return el("div", { class: "incident-story" },
     el("h4", {}, "Incident timeline"), na("No timeline events to display."));
+  function entry(event) {
+    const link = event.evaluation_id
+      ? el("button", { type: "button", class: "text-button" }, "Inspect evaluation")
+      : event.turn_id ? el("button", { type: "button", class: "text-button" }, "Inspect this request") : null;
+    if (link) link.addEventListener("click", () => event.evaluation_id
+      ? inspectEvaluation(event.evaluation_id, event.family) : jumpToRequest(event.turn_id));
+    const security = event.security_parts;
+    const detail = security?.local
+      ? `Local checks: ${security.local}. AX judge: ${security.ax || "no result recorded yet"}.`
+      : event.family ? null : event.description;
+    return el("li", {}, el("div", { class: "event-top" },
+      event.at ? ts(event.at) : na("Time not recorded"),
+      el("strong", {}, event.family ? friendly(event.family) : event.title || "Recorded event"), event.status ? pill(event.status) : null),
+      detail ? el("p", {}, detail) : null,
+      el("div", { class: "event-links" }, link,
+        event.href ? safeEvidenceLink(event.href, "Open recorded evidence") : null));
+  }
+  const items = [];
+  let passes = [];
+  function flushPasses() {
+    if (passes.length > 1) items.push(el("li", {}, el("details", {},
+      el("summary", {}, `${passes.length} checks passed`), el("ol", {}, passes.map(entry)))));
+    else if (passes.length) items.push(entry(passes[0]));
+    passes = [];
+  }
+  for (const event of events) {
+    if (event.kind === "evaluation" && event.status === "PASS") passes.push(event);
+    else {
+      flushPasses();
+      items.push(entry(event));
+    }
+  }
+  flushPasses();
   return el("div", { class: "incident-story" }, el("h4", {}, "Incident timeline"),
-    el("p", { class: "muted" }, "Recorded events in time order. A later observation does not rewrite an earlier result."),
-    el("ol", { class: "incident-events" }, events.map((event) => {
-      const requestLink = event.turn_id ? el("button", { type: "button", class: "text-button" }, "Inspect this request") : null;
-      if (requestLink) requestLink.addEventListener("click", () => jumpToRequest(event.turn_id));
-      return el("li", {}, el("div", { class: "event-top" },
-        event.at ? ts(event.at) : na("Time not recorded"),
-        el("strong", {}, event.title || "Recorded event"), event.status ? pill(event.status) : null),
-        event.description ? el("p", {}, event.description) : null,
-        el("div", { class: "event-links" }, requestLink,
-          event.href ? safeEvidenceLink(event.href, "Open recorded evidence") : null));
-    })));
+    el("ol", { class: "incident-events" }, items));
 }
 
 function evidenceText(text, empty) {
@@ -467,6 +518,26 @@ function explanationView(evaluation) {
   return details;
 }
 
+function localGradeLabel(progress) {
+  return progress.grade_summary?.result || (progress.verdict ? "Fix not accepted · grading reason unavailable" : "No result recorded");
+}
+
+function repairStageTitle(progress) {
+  return progress.verdict ? "Local grade: " + localGradeLabel(progress) : progress.title;
+}
+
+function gradingCounts(progress) {
+  const counts = progress.grade_summary;
+  if (!Number.isInteger(counts?.cases)) return null;
+  const target = Number.isInteger(counts.target_base_repeats)
+    ? `Target case: ${counts.target_base_passes}/${counts.target_base_repeats} repeats passed before the fix, ${counts.target_passes}/${counts.target_repeats} after. `
+    : Number.isInteger(counts.target_repeats) ? `Target case: ${counts.target_passes}/${counts.target_repeats} repeats passed. ` : "";
+  const coverage = Number.isInteger(counts.observed_turns)
+    ? `${counts.observed_turns} of ${counts.planned_turns} candidate turns observed across ${counts.cases} cases. ${counts.unknown_turns} inconclusive ${counts.unknown_turns === 1 ? "turn" : "turns"}.`
+    : `${counts.inconclusive} inconclusive ${counts.inconclusive === 1 ? "repeat" : "repeats"} across ${counts.cases} cases.`;
+  return el("p", { class: "muted" }, target, coverage);
+}
+
 function repairProgress(incident) {
   const progress = (incident.repair_attempts || []).at(-1)?.repair_progress;
   if (!progress?.preliminary) return null;
@@ -479,11 +550,26 @@ function repairProgress(incident) {
       el("li", {}, "Development checks: ", progress.development),
       el("li", {}, "Full evaluation: ", progress.evaluation,
         progress.started_at ? el("span", {}, " (started ", ts(progress.started_at), ")") : null),
-      el("li", {}, "Final local verdict: ", progress.verdict ? pill(progress.verdict) : "Not recorded")),
+      el("li", {}, "Local grade: ", localGradeLabel(progress),
+        gradingCounts(progress)),
+      el("li", {}, "GitHub CI: ", progress.github)),
     progress.workflow?.state !== "preliminary" ? el("p", { class: "muted" },
       "Coordinator workflow: ", progress.workflow?.state || "not recorded", ". ",
       progress.workflow?.description || "") : null,
     el("p", { class: "muted" }, progress.note));
+}
+
+function incidentCounts(incident, outbox) {
+  const parts = [];
+  const count = (n, one, many) => {
+    if (Number.isInteger(n)) parts.push(`${n} ${n === 1 ? one : many}`);
+  };
+  count(incident.occurrence_count, "occurrence", "occurrences");
+  if (Array.isArray(outbox)) count(outbox.filter((mail) =>
+    mail.incident_id === incident.incident_id && mail.status === "accepted").length,
+    "alert email accepted", "alert emails accepted");
+  count(incident.repair_attempts?.length, "repair attempt", "repair attempts");
+  return parts.length ? el("p", { class: "incident-counts" }, parts.join(" · ")) : null;
 }
 
 function renderIncidents(rows) {
@@ -495,6 +581,7 @@ function renderIncidents(rows) {
   return rows.map((i) => el("div", { class: "card", id: `incident-${i.incident_id}` },
     el("h3", {}, el("span", { class: "id" }, i.incident_id), pill(i.severity),
       named(i.rule), pill(i.status), `revision ${i.revision}`),
+    incidentCounts(i, state.outbox),
     currentCI(i.current_ci, i.repair_status),
     repairProgress(i),
     incidentTimeline(i),
@@ -541,7 +628,7 @@ function securityBreakdown(data) {
 function renderEvaluations(rows) {
   if (rows === null) return na("unavailable: the evaluations table is missing from this DB");
   if (!rows.length) return el("p", { class: "empty" }, "No evaluation results are recorded in this database yet.");
-  return rows.map((e) => el("article", { class: "card evaluation-card", id: `evaluation-${e.evaluation_id || e.turn_id}-${e.family}`, "data-turn-id": e.turn_id },
+  return rows.map((e) => el("article", { class: "card evaluation-card", id: `evaluation-${e.evaluation_id || e.turn_id}-${e.family}`, tabindex: "-1", "data-turn-id": e.turn_id },
     el("h3", {}, pill(e.label), e.family === "security" ? "Overall security" : named(e.family),
       e.turn && e.turn.scenario_id ? el("span", { class: "badge" }, `Test ${e.turn.scenario_id}`) : null,
       el("span", { class: "muted" }, cell("evaluations", e, "created_at", ts))),
@@ -599,7 +686,7 @@ function renderJobs(rows) {
       : na("No evaluation result recorded for this task");
     if (j.kind === "investigate") return el("span", {},
       j.outcome ? named(j.outcome) : "No proposal outcome recorded",
-      j.repair_progress?.preliminary ? el("span", {}, " · ", j.repair_progress.title)
+      j.repair_progress?.preliminary ? el("span", {}, " · ", repairStageTitle(j.repair_progress))
         : j.validation_state ? el("span", {}, " · acceptance check ", pill(j.validation_state)) : null);
     return na("No result recorded for this task type");
   };
@@ -661,18 +748,20 @@ function render() {
   if (state.error) return;
   const unavailable = state.unavailable;
   const un = document.getElementById("unavailable");
-  un.hidden = !unavailable.length;
   const otherUnavailable = unavailable.filter((u) => u !== "ci_runs");
+  const showMissingCI = unavailable.includes("ci_runs") && !(state.incidents || []).some(
+    (i) => i.current_ci || (i.repair_attempts || []).some((a) => a.repair_progress?.github
+      && a.repair_progress.github !== "No dispatch recorded"));
+  un.hidden = !showMissingCI && !otherUnavailable.length;
   un.replaceChildren(
-    ...(unavailable.includes("ci_runs") ? [el("p", {}, "CI results unavailable: This database has no linked "
-      + "GitHub Actions run. View CI results on GitHub.")] : []),
+    ...(showMissingCI ? [el("p", {}, "This database has no recorded GitHub Actions run.")] : []),
     ...(otherUnavailable.length ? ["Not available from this DB or integration, shown as "
       + "unavailable, never 0:",
     el("ul", {}, otherUnavailable.map((u) => el("li", {}, el("code", {}, u))))] : []));
 
   const put = (id, ...nodes) => document.querySelector(`#${id} .body`).replaceChildren(
     ...nodes.flat().filter((n) => n !== null && n !== undefined));
-  put("run-summary", runSummary(state.run_summary));
+  put("run-summary", runSummary(state.run_summary, state.coverage));
   put("incidents", renderIncidents(state.incidents));
   put("jobs", renderJobs(state.jobs));
   put("outbox", tableOf("outbox", state.outbox, [["Key", "dedupe_key"],
@@ -692,6 +781,7 @@ function render() {
     + "an estimate. No verified price table is applied here."));
   put("ax-bridge", renderBridge(state.ax_bridge));
   renderProgressStatus();
+  document.getElementById("progress-form").hidden = !state.progress?.available;
   document.getElementById("chat-form").hidden = !(state.progress && state.progress.available
     && state.progress.label === "integrated");
 }
@@ -743,7 +833,7 @@ function renderProgressStatus(extra) {
       " Labelled fixture events for UI checks, not a real turn.");
   } else {
     box.className = "banner";
-    box.textContent = "Events are emitted by the agent wrapper hooks as they happen.";
+    box.textContent = "Send a message to watch the travel agent work, or enter an existing request ID to follow it.";
   }
   if (extra) box.append(el("div", {}, extra));
 }
@@ -853,7 +943,7 @@ function renderTurnLinks(id) {
       ? incidents.map((i) => el("a", { href: "#incidents" }, i.incident_id, " "))
       : none("none for this turn")),
     el("dt", {}, "CI"), el("dd", {}, attempts.length
-      ? attempts.map((a) => el("span", {}, `${a.job_id}: `, a.repair_progress?.preliminary ? a.repair_progress.title : pill(a.validation_state), " "))
+      ? attempts.map((a) => el("span", {}, `${a.job_id}: `, a.repair_progress?.preliminary ? repairStageTitle(a.repair_progress) : pill(a.validation_state), " "))
       : missing("ci_runs") ? na("No GitHub Actions run is linked to this database.") : "—"),
     el("dt", {}, "Draft PR"), el("dd", {}, prs.length
       ? prs.map((i) => el("a", { href: i.pr_url, rel: "noopener noreferrer" }, i.pr_url))

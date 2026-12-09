@@ -243,7 +243,7 @@ def main(argv=None) -> int:
                 "title": pr_title(verdict),
                 "body": pr_body(
                     verdict,
-                    {"html_url": run_url},
+                    {"html_url": run_url, "status": "in_progress"},
                     context["CANDIDATE_SHA"],
                     args.base_sha,
                     changed_paths=paths,

@@ -225,23 +225,28 @@ def _coverage(turns, evaluations) -> dict | None:
         return None
     families, rows = {}, {}
 
-    # Quality-bridge rows are immutable revisions: count only the one current result per
-    # (turn, family), never the history. Other rows keep their per-row count.
-    # The local-only security row is that turn's baseline in the same selection.
-    def is_bridge(e):
-        return e.get("kind") == "native_quality_bridge" or e["family"] == "security"
+    from feedback_loop import native_quality
 
-    bridge = [e for e in evaluations if is_bridge(e)]
-    current = []
-    if bridge:
-        from feedback_loop import native_quality
-
-        current = [{"turn_id": t, "family": f, **c}
-                   for (t, f), c in native_quality.select_current(bridge).items()]  # fmt: skip
-    for e in [e for e in evaluations if not is_bridge(e)] + current:
-        f = families.setdefault(e["family"], {"family": e["family"], "labels": {}})
-        f["labels"][e.get("label")] = f["labels"].get(e.get("label"), 0) + 1
-        rows.setdefault(e["family"], set()).add(e["turn_id"])
+    # Local regrades are ordered by their recorded time. AX revisions use their
+    # evidence time and active contract, including local security as a fallback.
+    revisions = []
+    for row in evaluations:
+        if row.get("kind") == native_quality.KIND or row["family"] == "security":
+            revisions.append(row)
+            continue
+        try:
+            when = dt.datetime.fromisoformat(row["created_at"])
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=dt.UTC)
+            when = when.astimezone(dt.UTC).isoformat()
+        except (KeyError, TypeError, ValueError):
+            when = None
+        revisions.append({**row, "kind": "local", "evidence_at": when})
+    for (turn_id, family), result in native_quality.select_current(revisions).items():
+        f = families.setdefault(family, {"family": family, "labels": {}})
+        label = result["label"]
+        f["labels"][label] = f["labels"].get(label, 0) + 1
+        rows.setdefault(family, set()).add(turn_id)
     for name, f in families.items():  # pending, not success: no row for this family yet
         f["turns_without_row"] = sum(t["turn_id"] not in rows[name] for t in turns)
     evaluated = {e["turn_id"] for e in evaluations}
@@ -531,12 +536,15 @@ def load_ci_result(path: Path, db_path: Path) -> dict:
     if pair is None or verdict.get("mode") not in (None, "cached_evidence", "live"):
         raise ValueError("Recorded CI verdict has no supported target result or grading mode.")
     coverage = verdict.get("coverage", {})
+    from feedback_loop.grade_display import grade_summary
+
     no_regressions = all(
         p["candidate"]["passes"] >= p["base"]["passes"] for p in verdict["per_case"].values()
     )
     return {
         "incident_id": verdict["incident_id"],
         "verdict": view["verdict"],
+        "grading_result": grade_summary(verdict)["result"],
         "mode": verdict.get("mode"),
         "target_case": target,
         "base_passes": pair["base"]["passes"],

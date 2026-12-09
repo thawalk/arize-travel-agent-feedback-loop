@@ -476,3 +476,52 @@ def test_local_accept_does_not_replace_terminal_workflow():
         assert result["verdict"] == "ACCEPT"
         assert result["title"] == "Recorded local result: ACCEPT"
         assert result["workflow"] == {"state": "stopped", "description": description}
+
+
+def test_grading_stage_uses_observed_ci_status_and_distinguishes_an_explicit_stop():
+    from feedback_loop.workbench_explain import PRELIMINARY_EVIDENCE, repair_progress
+
+    attempt = {"patch_sha256": "a" * 64}
+    validation = {"evidence": PRELIMINARY_EVIDENCE}
+
+    def github():
+        return repair_progress(attempt, validation)["github"]
+
+    assert github() == "No dispatch recorded"
+    validation["coordinator"] = {"state": "stopped", "reason": "host_grade_not_accept"}
+    assert github().startswith("Not submitted")
+    validation["publication"] = {"status": "dispatched", "run_id": 7}
+    assert github().startswith("Dispatch recorded")
+    for status, expected in (
+        ("queued", "Queued"),
+        ("in_progress", "Running"),
+        ("completed", "Completed"),
+    ):
+        validation["github_observation"] = {"status": status, "run_id": 9}
+        assert github().startswith("Dispatch recorded")
+        validation["github_observation"]["run_id"] = 7
+        assert github() == expected
+
+
+def test_grading_summary_preserves_case_privacy_and_distinguishes_unknowns_from_failures():
+    from feedback_loop.grade_display import grade_summary
+
+    row = {"passes": 2, "repeats": 3, "inconclusive": 1}
+    body = {
+        "verdict": "BLOCKED",
+        "blocking_reasons": ["inconclusive:secret-case"],
+        "inventory": {"cases": {"secret-case": {"split": "held_out"}}},
+        "per_case": {"secret-case": {"base": {"passes": 3}, "candidate": row}},
+    }
+    assert grade_summary(body) == {
+        "result": "Inconclusive",
+        "cases": 1,
+        "passes": 2,
+        "repeats": 3,
+        "inconclusive": 1,
+    }
+    row["passes"] = 1
+    assert grade_summary(body)["result"] == "Failed"
+    assert grade_summary({"verdict": "BLOCKED", "blocking_reasons": ["sandbox_unavailable"]}) == {
+        "result": "Blocked"
+    }

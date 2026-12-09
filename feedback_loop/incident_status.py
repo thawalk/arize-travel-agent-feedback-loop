@@ -234,6 +234,7 @@ def current(receipts):
         "candidate_repeats",
         "cases_graded",
         "coverage_complete",
+        "grading_result",
         "no_regressions",
         "unit_status",
         "new_model_calls",

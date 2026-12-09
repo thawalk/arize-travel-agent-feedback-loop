@@ -26,7 +26,7 @@
   <nav>
     <a href="#incidents">Incidents</a><a href="#jobs">Background work</a><a href="#outbox">Alert emails</a>
     <a href="#evaluations">Evaluations</a><a href="#coverage">Coverage</a><a href="#usage">Usage</a>
-    <a href="#ax-bridge">AX monitoring</a><a href="#progress">Progress</a>
+    <a href="#ax-bridge">AX monitoring</a><a href="#progress">Travel agent request</a>
   </nav>
   <main>
     <section id="run-summary" aria-label="Selected run summary"><div class="body"></div></section>
@@ -38,10 +38,10 @@
     <section id="usage"><h2>Model usage</h2><p class="section-help">Recorded calls and tokens, grouped by component. Agent, evaluator and repair activity are separate.</p><div class="body"></div></section>
     <section id="ax-bridge"><h2>AX monitoring connection</h2><p class="section-help">Polls AX monitors of native judge results and queues Mailpit alerts. Rates cover evaluated PASS/FAIL turns only. UNKNOWN and missing judgments are excluded. Local checks remain separate, and monitor alerts request human investigation.</p><div class="body"></div></section>
     <section id="progress">
-      <h2>Turn progress</h2>
+      <h2>Travel agent request</h2>
       <div id="progress-status" class="banner"></div>
       <form id="chat-form" hidden>
-        <label for="chat-message">Demo turn</label>
+        <label for="chat-message">Your message</label>
         <input id="chat-message" name="message" maxlength="2000" required
                placeholder="Ask the travel agent">
         <button type="submit">Send message</button>
@@ -52,7 +52,7 @@
         <label for="turn-id">Request ID</label>
         <input id="turn-id" name="turn" placeholder="00000000-0000-0000-0000-000000000000"
                pattern="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" required>
-        <button type="submit">Follow progress</button>
+        <button type="submit">Watch this request</button>
       </form>
       <ol id="progress-events" class="timeline"></ol>
     </section>

@@ -277,7 +277,8 @@ const timelineText = (timeline) => ctx.incidentTimeline({timeline}).textContent;
 const detection = {kind: "detected", title: "Problem detected"};
 const evaluation = {kind: "evaluation", title: "Answer evaluated", turn_id: "turn-1"};
 const alert = {kind: "alert", title: "Alert accepted by mail server"};
-console.log(JSON.stringify([timelineText([detection, evaluation, alert]),
+const pass = {...evaluation, evaluation_id: "check-2", family: "helpfulness", status: "PASS"};
+console.log(JSON.stringify([timelineText([detection, evaluation, pass, pass, alert]),
   timelineText([detection]), timelineText([alert])]));
 """
     )
@@ -288,6 +289,7 @@ console.log(JSON.stringify([timelineText([detection, evaluation, alert]),
     mixed, only_detection, only_alert = json.loads(out.stdout)
     assert "Problem detected" not in mixed
     assert "Answer evaluated" in mixed and "Inspect this request" in mixed
+    assert "2 checks passed" in mixed and "Inspect evaluation" in mixed
     assert "Alert accepted by mail server" in mixed
     assert "Alert accepted by mail server" in only_alert
     assert "No timeline events to display" in only_detection
@@ -302,7 +304,12 @@ def test_ci_run_cell_claims_a_local_verdict_only_when_one_is_recorded():
     assert none == no_verdict == "unavailable: no GitHub workflow run recorded"
     assert local.endswith("The CI verdict above was run locally")
     assert accepted[0] == "accepted" and "CI passed" in accepted[1] and "CI passed" in accepted[2]
-    assert blocked[0] == "blocked" and "CI blocked" in blocked[1] and "CI blocked" in blocked[2]
+    assert blocked[0] == "blocked"
+    assert "Fix not accepted · grading reason unavailable" in blocked[1]
+    assert (
+        "grading reason unavailable" in blocked[2]
+        and "Recorded machine verdictBLOCKED" in blocked[2]
+    )
     assert stale[0] == read_failed[0] == "unknown"
     assert "CI result needs rechecking" in stale[1] and "CI result needs rechecking" in stale[2]
     assert (
@@ -423,3 +430,22 @@ def test_a_fresh_verdict_without_mode_loads_with_mode_not_recorded(db, tmp_path)
     assert load(body | {"mode": "live"})["mode"] == "live"
     with pytest.raises(ValueError):
         load(body | {"mode": "replay_unknown"})
+
+
+def test_local_regrade_counts_once_in_current_coverage():
+    from feedback_loop import workbench
+
+    turns = [{"turn_id": "t"}]
+    first = {
+        "turn_id": "t",
+        "family": "price_availability",
+        "label": "FAIL",
+        "coverage_complete": True,
+        "created_at": "2026-12-09T11:00:00Z",
+    }
+    later = {**first, "label": "PASS", "created_at": "2026-12-09T20:00:00+08:00"}
+    assert workbench._coverage(turns, [later, first])["families"][0]["labels"] == {"PASS": 1}
+    conflicting = {**first, "created_at": later["created_at"]}
+    assert workbench._coverage(turns, [later, conflicting])["families"][0]["labels"] == {
+        "UNKNOWN": 1
+    }

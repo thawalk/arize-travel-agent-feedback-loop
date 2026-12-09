@@ -6,6 +6,8 @@ import math
 import re
 from collections import Counter
 
+from feedback_loop.grade_display import grade_summary
+
 ARG_KEYS = {"origin", "destination", "date", "city", "check_in", "check_out", "days", "interests"}
 RESULT_KEYS = {
     "flight_number",
@@ -158,7 +160,81 @@ def _coordinator_workflow(coordinator):
     return {"state": coordinator["state"], "description": description}
 
 
+def _github_progress(attempt, validation):
+    from feedback_loop import incident_status
+
+    publication = validation.get("publication") or {}
+    receipts = validation.get("ci_receipts") or []
+    current = incident_status.current(receipts)
+    if current:
+        if not current.get("stale") and current.get("ci_status") in ("accepted", "blocked"):
+            return "Completed"
+        return "Latest status unverified"
+    run_id = publication.get("run_id")
+    observed = validation.get("github_observation") or {}
+    if observed.get("run_id") and (run_id is None or run_id == observed["run_id"]):
+        if status := {"queued": "Queued", "in_progress": "Running", "completed": "Completed"}.get(
+            observed.get("status")
+        ):
+            return status
+    for receipt in reversed(receipts):
+        if isinstance(receipt, dict) and receipt.get("run_id") == run_id and run_id:
+            if receipt.get("ci_verdict_sha256"):
+                return "Completed"
+    if publication.get("status") in ("dispatched", "pending_correlation") or attempt.get(
+        "ci_run_id"
+    ):
+        return "Dispatch recorded · GitHub status unconfirmed"
+    coordinator = validation.get("coordinator") or {}
+    reason = coordinator.get("reason") or ""
+    if coordinator.get("state") == "stopped" and (
+        reason
+        in {
+            "host_grade_not_accept",
+            "publish_not_requested",
+            "proposal_identity_mismatch",
+            "needs_human_security",
+        }
+        or reason.startswith(("before_publish:", "preconditions:", "no_gradable_candidate:"))
+    ):
+        return "Not submitted · coordinator stopped before dispatch"
+    return "No dispatch recorded"
+
+
 def repair_progress(attempt, validation, run_dir=None):
+    view = _local_progress(attempt, validation, run_dir)
+    view["github"] = _github_progress(attempt, validation)
+    host = validation.get("host_grade") or {}
+    if view["verdict"] is None:
+        return view
+    summary = view.get("grade_summary") or {}
+    if host.get("verdict_sha256") and view["verdict"] == host.get("verdict"):
+        stored = host.get("summary") or {}
+        if stored.get("result") in ("Passed", "Failed", "Inconclusive", "Blocked"):
+            summary = {"result": stored["result"]}
+            for key in (
+                "cases",
+                "passes",
+                "repeats",
+                "inconclusive",
+                "target_passes",
+                "target_repeats",
+                "target_base_passes",
+                "target_base_repeats",
+                "observed_turns",
+                "planned_turns",
+                "unknown_turns",
+            ):
+                if type(stored.get(key)) is int and stored[key] >= 0:
+                    summary[key] = stored[key]
+    if not summary and view["verdict"] in ("ACCEPT", "REJECT"):
+        summary = {"result": "Passed" if view["verdict"] == "ACCEPT" else "Failed"}
+    if summary:
+        view["grade_summary"] = summary
+    return view
+
+
+def _local_progress(attempt, validation, run_dir=None):
     """Explain the development gate without mistaking it for the full host grade.
 
     An explicitly selected coordinator run can supply a recorded start, never a process
@@ -217,6 +293,7 @@ def repair_progress(attempt, validation, run_dir=None):
             view.update(
                 evaluation="Finished",
                 verdict=host["verdict"],
+                finished_at=host.get("recorded_at"),
                 title="Recorded local result: " + host["verdict"],
                 note="Coordinator result recorded on this attempt. GitHub and review are separate.",
             )
@@ -228,7 +305,8 @@ def repair_progress(attempt, validation, run_dir=None):
                 evaluation="Stopped · no final verdict recorded",
                 title="Full evaluation stopped · no final verdict recorded",
             )
-        return view
+        if run_dir is None:
+            return view
     if isinstance(validation.get("publication"), dict):
         view["workflow"] = {
             "state": "publication_recorded",
@@ -236,7 +314,7 @@ def repair_progress(attempt, validation, run_dir=None):
                 "Publication was attempted. See the recorded workflow and GitHub status."
             ),
         }
-    if isinstance(host, dict) or run_dir is None:
+    if run_dir is None:
         return view
 
     def read(path):
@@ -265,6 +343,11 @@ def repair_progress(attempt, validation, run_dir=None):
         started = next((e for e in events if e.get("phase") == "grade_started"), None)
         if started is None:
             return view
+        finished = next((e for e in reversed(events) if e.get("phase") == "grade_done"), None)
+        if isinstance(host, dict) and (
+            not finished or finished.get("verdict_sha256") != host.get("verdict_sha256")
+        ):
+            return view
         when = dt.datetime.fromisoformat(started["at"])
         if when.tzinfo is None:
             return view
@@ -276,7 +359,6 @@ def repair_progress(attempt, validation, run_dir=None):
                 "Recorded coordinator progress. This does not confirm the process is still running."
             ),
         )
-        finished = next((e for e in reversed(events) if e.get("phase") == "grade_done"), None)
         if finished:
             view.update(
                 evaluation="Finished · verdict not verified",
@@ -310,6 +392,8 @@ def repair_progress(attempt, validation, run_dir=None):
                     view.update(
                         evaluation="Finished",
                         verdict=body["verdict"],
+                        grade_summary=grade_summary(body),
+                        finished_at=finished.get("at"),
                         title="Full local evaluation: " + body["verdict"],
                         note=(
                             "Recorded local grade. GitHub evaluation, "
@@ -394,6 +478,7 @@ def timeline(incident, evaluations, jobs, outbox, validations):
         )
     for e in evaluations or []:
         if e.get("turn_id") in turns:
+            security = e.get("security_breakdown") or {}
             add(
                 e.get("created_at"),
                 "Answer evaluated",
@@ -401,6 +486,9 @@ def timeline(incident, evaluations, jobs, outbox, validations):
                 "evaluation",
                 e.get("label"),
                 turn_id=e.get("turn_id"),
+                evaluation_id=e.get("evaluation_id"),
+                family=e.get("family"),
+                security_parts={k: v["label"] for k, v in security.items() if k in ("local", "ax")},
             )
     for mail in outbox or []:
         if mail.get("incident_id") == incident["incident_id"] and mail.get("accepted_at"):
@@ -455,6 +543,16 @@ def timeline(incident, evaluations, jobs, outbox, validations):
                 "Recorded start. See repair progress for the final result, when available.",
                 "host_grade",
                 "started",
+                job_id=a["job_id"],
+            )
+        if progress.get("finished_at") and progress.get("verdict"):
+            summary = progress.get("grade_summary") or {}
+            add(
+                progress["finished_at"],
+                "Local grading finished",
+                "The candidate completed the local grading stage.",
+                "host_grade",
+                summary.get("result") or progress["verdict"],
                 job_id=a["job_id"],
             )
         validation = _json(validations.get(a["job_id"]), {})

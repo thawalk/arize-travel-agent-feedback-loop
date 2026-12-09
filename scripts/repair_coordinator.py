@@ -64,6 +64,7 @@ from repair_attempt import keychain_key
 
 from feedback_loop import candidate_grade as cg
 from feedback_loop import publisher, store
+from feedback_loop.grade_display import grade_summary
 
 ROOT = cg.ROOT
 OWNER, REPO_NAME = rrp.REPO.split("/")
@@ -147,7 +148,9 @@ def held(conn, incident_id: str) -> bool:
     return row[0] in store.HUMAN_ONLY_REPAIR
 
 
-def writeback(conn, job_id: str, incident_id: str, status: str, pr_url=None, **append) -> None:
+def writeback(
+    conn, job_id: str, incident_id: str, status: str | None, pr_url=None, **append
+) -> None:
     """Append keys to the attempt's validation and set the incident status, never touching
     a security hold. Existing keys (the investigate record) are never rewritten."""
     with store.tx(conn):
@@ -340,6 +343,8 @@ def run(args) -> int:
             else {"verdict": None, "reasons": ["host_grade_unbound"]}
         ),
     }
+    if bound:
+        host_grade.update(summary=grade_summary(body), recorded_at=store.now())
     fresh_ci_retry = bool(
         bound
         and args.publish
@@ -497,6 +502,18 @@ def observe(conn, run_dir: Path) -> dict:
             return finish("needs_human", "needs_human", sorted(set(hard)))
         if run.get("display_title") != name:
             return pending("run_title_not_rendered")
+        if run.get("status") in {"queued", "in_progress", "completed"}:
+            writeback(
+                conn,
+                done["preflight"]["job_id"],
+                incident,
+                None,
+                github_observation={
+                    "run_id": run_id,
+                    "status": run["status"],
+                    "observed_at": store.now(),
+                },
+            )
         if run.get("status") != "completed":
             return pending("run_not_completed")
         reasons = []

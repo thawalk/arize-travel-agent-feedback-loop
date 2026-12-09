@@ -1,4 +1,4 @@
-"""Report a historical BLOCKED repair proposal as a draft PR, clearly marked NOT ACCEPTED.
+"""Report a historical repair with inconclusive coverage as an Inconclusive draft PR.
 
 Run only by `.github/workflows/report-repair-proposal.yml` on main. It reads one finished
 `feedback-loop` run and its sealed staff verdict artifact, re-checks the candidate branch
@@ -32,6 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from feedback_loop import candidate_grade as cg  # noqa: E402
+from feedback_loop.grade_display import grade_summary  # noqa: E402
 from feedback_loop.publisher import base_is_direct_parent  # noqa: E402
 
 REPO = "thawalk/arize-travel-agent-feedback-loop"
@@ -182,7 +183,10 @@ def pr_title(verdict: dict) -> str:
     subject = {"G16": "Full-stay hotel availability", "G10": "Flight direction"}.get(
         target, f"DEV {target} recommendations"
     )
-    prefix = "[BLOCKED] " if verdict["verdict"] != "ACCEPT" else ""
+    grade = grade_summary(verdict)["result"] or "Unverified"
+    if verdict["inventory"]["cases"].get(target, {}).get("split") != "dev":
+        subject = "Recommendation"
+    prefix = "" if grade == "Passed" else f"[{grade}] "
     return f"{prefix}{subject} repair ({verdict['incident_id']})"
 
 
@@ -202,15 +206,32 @@ def pr_body(
         raise ValueError("PR description verdict seal is invalid")
     view = cg.repair_view(verdict)
     target = verdict["target_case"]
-    if target not in view["dev_per_case"]:
+    if verdict["inventory"]["cases"].get(target, {}).get("split") != "dev":
         raise ValueError("PR description target must be a DEV case")
-    pair = view["dev_per_case"][target]
+    pair = view["dev_per_case"].get(target)
     accepted = verdict["verdict"] == "ACCEPT"
-    status = (
-        "**ACCEPTED by the trusted quality gate - draft awaiting human review**"
-        if accepted
-        else "**NOT ACCEPTED - evaluation coverage incomplete**"
-    )
+    summary = grade_summary(verdict)
+    grade = summary["result"]
+    status = {
+        "Passed": "**Accepted.** The quality gate passed. Engineering review is next.",
+        "Inconclusive": "**Inconclusive.** The grader could not determine whether every required "
+        "answer met the criteria. This draft is for investigation.",
+        "Failed": "**Failed.** The proposed repair failed a required check.",
+        "Blocked": "**Blocked.** A prerequisite prevented the grader from accepting this repair.",
+    }.get(grade, "**Unverified.** The grading evidence does not establish an outcome.")
+    workflow_status = {
+        "queued": "Queued",
+        "in_progress": "In progress",
+        "completed": "Completed",
+    }.get(run.get("status"), "Status unavailable")
+    if run.get("status") == "completed":
+        conclusion = run.get("conclusion")
+        if conclusion == "success":
+            workflow_status = "Workflow completed successfully"
+            if grade == "Inconclusive":
+                workflow_status += ". The repair grade remains inconclusive"
+        else:
+            workflow_status += f" ({conclusion or 'conclusion unavailable'})"
     reference = {
         "G16": "Hotel availability must cover every booked night.",
         "G10": "Flight origin and destination must match the requested direction.",
@@ -229,16 +250,20 @@ def pr_body(
         turns = provenance.get("evidence_turns")
         saved = f"{turns} saved answers" if type(turns) is int else "saved answers"
         validation_mode = f"CI regraded {saved} against reference facts and the frozen baseline."
+        if not verdict["per_case"]:
+            validation_mode = "CI selected saved-answer regrading. No case results were recorded."
         if type(calls) is int and calls == 0:
             validation_mode += " No new agent answers were generated. Zero new model calls."
         source = provenance.get("source_run_id")
         if source:
-            validation_mode += f" Source grading run: {source}."
-    elif fresh_execution or verdict.get("usage"):
+            validation_mode += f" Saved answers came from grading run {source}."
+    elif verdict.get("usage") or (fresh_execution and verdict["per_case"]):
         validation_mode = (
             "CI generated fresh candidate conversations, graded them against reference "
             "facts, and compared their results with the frozen baseline."
         )
+    elif fresh_execution:
+        validation_mode = "CI selected fresh generation. No case results were recorded."
     else:
         validation_mode = "Execution mode was not recorded in this artifact."
     coverage = verdict.get("coverage") or {}
@@ -260,13 +285,25 @@ def pr_body(
     )
     blockers = []
     if view["protected_set_blocked"]:
-        blockers.append("Protected evaluation coverage incomplete. Inspect the staff artifact.")
+        blockers.append("The protected evaluation set requires staff review.")
+    public_reason = {
+        "frozen_grader_missing": "The frozen grader was missing.",
+        "candidate_runner_unavailable": "The candidate runner was unavailable.",
+        "regression_not_base_fail_candidate_pass": "The reproduction test did not confirm the fix.",
+        "unit_failed": "A unit test failed.",
+        "pass_count_drop": "The candidate passed fewer repeats than the baseline.",
+        "refusal_regression": "The candidate withheld more answers than the baseline.",
+        "target_not_fixed": "The grader could not confirm a fix for every target repeat.",
+    }
     for reason in view["reasons"]:
         code, _, case = reason.partition(":")
         if code == "inconclusive" and case in view["dev_per_case"]:
             blockers.append(f"DEV {case} has an incomplete assessment. Inspect its staff evidence.")
         else:
-            blockers.append("A trusted grading check remains blocked. Inspect the staff artifact.")
+            message = public_reason.get(
+                code, "A grading requirement remains unmet. Inspect the staff artifact."
+            )
+            blockers.append(f"DEV {case}. {message}" if case in view["dev_per_case"] else message)
     # Only fixed, known diagnostic codes from DEV rows become public explanations.
     explanations = {
         "uncovered_date": "a date mention was not fully captured",
@@ -281,12 +318,13 @@ def pr_body(
             for code in codes if isinstance(codes, list) else []:
                 if isinstance(code, str) and code in explanations:
                     blockers.append(f"DEV {row['case_id']}: {explanations[code]}.")
-    remaining = "\n".join(f"- {x}" for x in dict.fromkeys(blockers)) or "- None recorded."
-    next_step = (
-        "Review the implementation and evidence before approving a release."
-        if accepted
-        else "Resolve the incomplete assessment, then obtain a new trusted grade before merge."
-    )
+    remaining = "\n".join(f"- {x}" for x in dict.fromkeys(blockers))
+    next_step = {
+        "Passed": "Review the implementation and regression test before approving a release.",
+        "Inconclusive": "Inspect the ungraded answers in the staff artifact, then rerun the grade.",
+        "Failed": "Investigate the failed checks before submitting a revised repair.",
+        "Blocked": "Restore the required inputs or configuration and rerun grading before merge.",
+    }.get(grade, "Inspect the staff artifact before taking action.")
     markers = f"fingerprint: {fingerprint}\n" if fingerprint else ""
     # This exact pair is the existing publisher's accepted-draft marker. Never give
     # BLOCKED proposals the lower-case candidate marker, even if a fingerprint is supplied.
@@ -297,46 +335,49 @@ def pr_body(
         else ""
     )
     candidate_line = f"candidate: {candidate_sha}" if accepted else f"Candidate: {candidate_sha}"
-    before = f"{pair['base']['passes']}/{pair['base']['repeats']}"
-    after = f"{pair['candidate']['passes']}/{pair['candidate']['repeats']}"
+    before = f"{pair['base']['passes']}/{pair['base']['repeats']}" if pair else "ungraded"
+    after = f"{pair['candidate']['passes']}/{pair['candidate']['repeats']}" if pair else "ungraded"
     cases = f"{coverage.get('cases_graded', 'unknown')}/{coverage.get('cases_planned', 'unknown')}"
-    unknown_note = (
-        "UNKNOWN means incomplete assessment, not a pass or a proven regression."
-        if not accepted
-        else ""
+    reductions = "present" if reduced else "none observed"
+    if not verdict["per_case"]:
+        reductions = "unavailable"
+    coverage_text = (
+        f"{cases} cases represented, baseline {complete('base')}, candidate {complete('candidate')}"
     )
+    if "inconclusive" in summary:
+        coverage_text += f". Inconclusive candidate repeats: {summary['inconclusive']}"
+
     return f"""{status}
 
+| Grading snapshot | Observation |
+| --- | --- |
+| **GitHub Actions at report time** | {workflow_status}. [Current run status]({run["html_url"]}). |
+| **Quality gate** | {grade or "Unverified"} |
+| **Target DEV {target}** | {before} -> {after} passes |
+
 ### Problem and proposed change
-Proposed outcome: {problem}
-Baseline DEV {target}: {before} passes.
+{problem}
 {change}
 
-### Validation
-- Target DEV {target}: {before} -> {after} passes.
-- Unit tests: {verdict["unit"]["status"]}.
-- Reproduction test: base {reg["base"]}, candidate {reg["candidate"]}.
-- Availability boundary checks: {invariants["status"]}{stays}.
-- Coverage: {cases} cases assessed, base {complete("base")}, candidate {complete("candidate")}.
-- Baseline pass-count reductions: {"present" if reduced else "none"}.
-{unknown_note}
-
-Grading run: [Open CI evidence]({run["html_url"]})
-
-### What CI ran
-CI ran unit tests on the proposed code and the bug reproduction on original and proposed code.
-It checked hotel stays on the first and last available nights.
+### What CI checked
 {validation_mode}
 
-### Remaining checks and review
+| Check | Recorded result |
+| --- | --- |
+| Unit tests on the proposed code | {verdict["unit"]["status"]} |
+| Bug reproduction | Original code {reg["base"]}, proposed code {reg["candidate"]} |
+| First and last available hotel nights | {invariants["status"]}{stays} |
+| Evaluation coverage | {coverage_text} |
+| Cases with fewer passing repeats | {reductions} |
+
+### Reviewer action
 {remaining}
 {next_step}
-This draft is not merged or deployed. Commit statuses remain the grader's decision.
 
 <details>
 <summary>DEV results</summary>
 
-| Case | Base passes | Base UNKNOWN | Candidate passes | Candidate UNKNOWN |
+| DEV case | Baseline passes | Baseline inconclusive | Candidate passes | Candidate inconclusive |
 | --- | --- | --- | --- | --- |
 {rows}
 
@@ -352,6 +393,7 @@ base (main at grade time): {verdict["base_sha"]}
 Main when described: {main_sha}
 {candidate_line}
 {markers}Patch sha256: {verdict["patch_sha256"]}
+Recorded gate code: {verdict["verdict"]}
 CI verdict sha256: {verdict["verdict_sha256"]}
 {publisher_line}
 ```

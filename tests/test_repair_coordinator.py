@@ -449,6 +449,8 @@ def test_sync_ci_binds_run_statuses_sealed_verdict_and_bot_draft(loop, monkeypat
     assert validation["host_grade"]["verdict"] == "ACCEPT"  # earlier records are kept
     (receipt,) = validation["ci_receipts"]
     assert receipt["reasons"] == [] and receipt["run_id"] == 7
+    assert validation["github_observation"]["status"] == "completed"
+    assert validation["github_observation"]["run_id"] == 7
 
 
 def test_sync_ci_never_marks_a_red_gate_or_blocked_verdict_accepted(loop, monkeypatch):

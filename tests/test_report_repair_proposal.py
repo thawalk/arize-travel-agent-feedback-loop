@@ -47,10 +47,11 @@ def test_blocked_only_by_inconclusive_coverage_is_eligible_and_body_hides_held_o
     v = verdict()
     assert rrp.eligibility(v, cg.repair_view(v), RUN) == []
     body = rrp.pr_body(v, RUN, "c" * 40, "d" * 40)
-    assert body.startswith("**NOT ACCEPTED - evaluation coverage incomplete**")
+    assert rrp.pr_title(v).startswith("[Inconclusive]")
+    assert body.startswith("**Inconclusive.")
     assert body.count("```") == 2
-    assert "HX" not in body and "Target DEV G16: 0/3 -> 3/3" in body
-    assert "Protected evaluation coverage incomplete." in body
+    assert "HX" not in body and "Target DEV G16** | 0/3 -> 3/3" in body
+    assert "protected evaluation set" in body
 
 
 @pytest.mark.parametrize("over, reason", [
@@ -353,3 +354,58 @@ def test_description_does_not_assume_saved_or_fresh_execution(extra, expected):
     assert expected in body
     assert "without generating new agent answers" not in body
     assert "Zero new model calls" not in body
+
+
+@pytest.mark.parametrize(
+    "outcome, run, expected",
+    [
+        ("ACCEPT", {"status": "in_progress"}, "In progress"),
+        (
+            "BLOCKED",
+            {"status": "completed", "conclusion": "success"},
+            "Workflow completed successfully. The repair grade remains inconclusive",
+        ),
+        ("BLOCKED", {"status": "completed", "conclusion": "failure"}, "Completed (failure)"),
+        ("BLOCKED", {}, "Status unavailable"),
+    ],
+)
+def test_workflow_snapshot_is_independent_of_quality_grade(outcome, run, expected):
+    v = verdict(
+        verdict=outcome, blocking_reasons=[] if outcome == "ACCEPT" else ["inconclusive:HX"]
+    )
+    body = rrp.pr_body(v, {**RUN, **run}, "c" * 40, BASE)
+    assert f"GitHub Actions at report time** | {expected}" in body
+    assert ("**Accepted." in body) == (outcome == "ACCEPT")
+    assert ("**Inconclusive." in body) == (outcome != "ACCEPT")
+
+
+def test_hard_block_before_any_grades_never_claims_that_tests_ran():
+    v = verdict(
+        blocking_reasons=["frozen_grader_missing"],
+        per_case={},
+        unit={"status": "not_run"},
+        regression={"base": "not_run", "candidate": "not_run"},
+        invariants={"status": "not_run"},
+    )
+    assert rrp.pr_title(v).startswith("[Blocked]")
+    body = rrp.pr_body(v, RUN, "c" * 40, BASE)
+    assert body.startswith("**Blocked.") and "frozen grader" in body.lower()
+    assert "CI ran unit tests" not in body and "none recorded" not in body.lower()
+
+
+@pytest.mark.parametrize(
+    "reason, expected",
+    [
+        ("unit_failed", "Failed"),
+        ("candidate_runner_unavailable", "Blocked"),
+    ],
+)
+def test_mixed_reasons_include_both_incomplete_coverage_and_the_other_obstacle(reason, expected):
+    v = verdict(blocking_reasons=["inconclusive:HX", reason])
+    body = rrp.pr_body(v, RUN, "c" * 40, BASE)
+    assert rrp.pr_title(v).startswith(f"[{expected}]") and body.startswith(f"**{expected}.")
+    assert "protected evaluation set" in body and "HX" not in body
+    assert "Inconclusive candidate repeats: 2" in body
+    assert "blocked_for_more_than_inconclusive_coverage" in rrp.eligibility(
+        v, cg.repair_view(v), RUN
+    )

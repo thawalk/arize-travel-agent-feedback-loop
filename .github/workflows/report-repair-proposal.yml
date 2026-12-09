@@ -1,5 +1,5 @@
 # Report-only. Opens one draft PR for a finished feedback-loop run whose sealed verdict is
-# BLOCKED only by inconclusive coverage, titled and described as NOT ACCEPTED. It runs after
+# BLOCKED only by inconclusive coverage. The draft is labeled Inconclusive. It runs after
 # every successful feedback-loop run dispatched on main, where the helper's --auto skips any
 # verdict that is not eligible without posting, and by hand for an older run.
 # It does not grade, post statuses, approve, ready, merge or deploy. A passing run is

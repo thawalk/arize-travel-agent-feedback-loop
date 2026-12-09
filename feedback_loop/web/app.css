@@ -34,10 +34,10 @@ section { background: var(--card); border: 1px solid var(--line); border-radius:
 .pill { display: inline-block; padding: 0 7px; border-radius: 4px; font-size: 12px;
   font-weight: 600; background: var(--line); }
 /* Green is only for a PASS verdict or SMTP acceptance. A finished process is neutral. */
-.pill.PASS, .pill.accepted { background: var(--ok-bg); color: var(--ok); }
-.pill.FAIL, .pill.dead, .pill.delivery_failed, .pill.REJECTED, .pill.attempt_failed,
+.pill.PASS, .pill.Passed, .pill.accepted { background: var(--ok-bg); color: var(--ok); }
+.pill.FAIL, .pill.Failed, .pill.dead, .pill.delivery_failed, .pill.REJECTED, .pill.attempt_failed,
 .pill.candidate_rejected { background: var(--bad-bg); color: var(--bad); }
-.pill.UNKNOWN, .pill.failed_retryable, .pill.retrying, .pill.pending, .pill.queued,
+.pill.UNKNOWN, .pill.Inconclusive, .pill.Blocked, .pill.failed_retryable, .pill.retrying, .pill.pending, .pill.queued,
 .pill.running, .pill.sending, .pill.BLOCKED, .pill.candidate_blocked, .pill.checking,
 .pill.attempt_running, .pill.NO_CANDIDATE, .pill.held_muted { background: var(--warn-bg);
   color: var(--warn); }
