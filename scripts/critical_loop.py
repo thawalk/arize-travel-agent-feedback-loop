@@ -357,10 +357,7 @@ def rate_check(db, state_path, control: bool, alert_mode: str = "legacy") -> dic
     from feedback_loop import rate_monitor
 
     now = datetime.now(UTC)
-    source = rate_monitor.read_source(db)
-    report = (rate_monitor.unavailable(source) if isinstance(source, str)
-              else rate_monitor.rates(*source, now))  # fmt: skip
-    report["control"] = control
+    report = rate_monitor.report(db, now, control=control)
     if alert_mode == "ax":  # one owner per family: AX monitors and the bridge alert
         return {"report": report, "monitor": {"owner": "ax", "actions": [], "deliveries": []}}
     state = rate_monitor.connect_state(state_path, control=control)

@@ -136,6 +136,13 @@ def unavailable(reason: str) -> dict:
     return {"status": "unavailable", "reason": reason, "families": None, "security": None}
 
 
+def report(db_path: Path, now: dt.datetime, *, control: bool) -> dict:
+    source = read_source(db_path)
+    result = unavailable(source) if isinstance(source, str) else rates(*source, now)
+    result["control"] = control
+    return result
+
+
 def read_source(db_path: Path, select_current=None) -> tuple[list[Turn], list[CurrentRow]] | str:
     """Live turns and their current rows from the backend DB, read-only. Returns a reason
     code string instead when the source cannot be read safely."""

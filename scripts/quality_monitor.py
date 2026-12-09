@@ -31,10 +31,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     now = dt.datetime.now(dt.UTC)
-    source = rate_monitor.read_source(args.source)
-    report = (rate_monitor.unavailable(source) if isinstance(source, str)
-              else rate_monitor.rates(*source, now))  # fmt: skip
-    report["control"] = args.control
+    report = rate_monitor.report(args.source, now, control=args.control)
     state = rate_monitor.connect_state(args.state, control=args.control)
 
     def send(subject, body, *, message_id):

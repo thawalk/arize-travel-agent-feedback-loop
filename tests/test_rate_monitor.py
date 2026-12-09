@@ -54,6 +54,24 @@ def test_window_threshold_and_denominator(fails, passes, unknown, breach, rate):
     assert r["families"]["helpfulness"]["fail_rate"] is None
 
 
+def test_report_composes_valid_and_unavailable_sources(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        rate_monitor, "read_source", lambda path: calls.append(path) or "source_unreadable"
+    )
+    assert rate_monitor.report("db.sqlite3", NOW, control=True) == {
+        "status": "unavailable",
+        "reason": "source_unreadable",
+        "families": None,
+        "security": None,
+        "control": True,
+    }
+    monkeypatch.setattr(rate_monitor, "read_source", lambda path: ([], []))
+    valid = rate_monitor.report("db.sqlite3", NOW, control=False)
+    assert valid["status"] == "ok" and valid["control"] is False
+    assert calls == ["db.sqlite3"]
+
+
 def test_price_and_security_never_alert():
     turns = _turns(4)
     rows = [
