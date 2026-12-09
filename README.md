@@ -1,352 +1,265 @@
-# AI Travel Agent
+# Travel Agent Feedback Loop
 
-A simple AI travel agent built on the Anthropic API. It helps users plan trips: searching flights and hotels, checking the weather, and assembling day-by-day itineraries. All travel data comes from local JSON fixtures in `data/` — there are no external API calls beyond the LLM.
+> A local prototype that turns travel-agent failures into evidence-backed draft fixes while keeping evaluation policy, merge, and deployment under human control.
 
-It exposes two interfaces:
+The business goal is to reduce **active human minutes per reviewed fix**, including triage, investigation, coding, test setup, and review.
+The loop automates the mechanical work around that decision and leaves the final engineering judgment to a person.
+Human-hours saved is **not measured yet** because there is no timed manual baseline or timed human review.
 
-- an interactive **CLI chat** (`python -m agent.chat`)
-- a **FastAPI endpoint** (`POST /chat`) with in-memory multi-turn conversations
+This project wraps Arize AX observability and evaluation around Arize's sample travel agent.
+The agent searches local JSON fixtures rather than live travel inventory, and it cannot book anything.
 
-## How it works
+[Offline quickstart](#five-minute-offline-quickstart) · [Architecture](#architecture) · [Evidence](#what-has-been-exercised) · [Evaluation policy](#evaluation-and-alert-policy) · [Trust boundaries](#trust-boundaries)
 
-The agent is a standard Anthropic tool-calling loop, written plainly with no frameworks:
+## Customer problem
 
+The starter agent was being tested manually before a broader rollout.
+The customer needed a repeatable way to detect bad recommendations, understand failures, propose a code fix, and prove that the fix did not regress previously working behavior.
+
+The discovery priorities shape the implementation:
+
+- A single fabricated price or availability claim should create an incident.
+- Wrong destinations, tool issues, and unhelpful answers should be monitored over a rolling 24-hour window.
+- A second generic failure in one session should alert the team.
+- PII must be removed before data reaches an observability system.
+- A repair may become a draft PR only after software checks and a frozen golden-set gate.
+- A human must review the PR before merge or deployment.
+- A cheaper model is useful only if it passes the same quality contract.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U[User] --> A[Starter travel agent]
+    A --> P[Post-turn privacy boundary]
+    P --> D[(SQLite audit store)]
+    P --> X[Arize AX traces]
+
+    D --> L[Local critical checks]
+    X --> J[Native AX judges]
+    J --> M[24-hour AX monitors]
+    M --> B[Local monitor bridge]
+
+    L --> I[Incident and durable outbox]
+    B --> H[Human investigation]
+    I --> H
+
+    I -->|Eligible DEV incident and explicit opt-in| R[Bounded repair agent]
+    R --> S[No-network candidate sandbox]
+    S --> G[Unit and frozen golden gate]
+    G -->|BLOCKED| H
+    G -->|ACCEPT| PR[Draft repair PR]
+    PR --> H
 ```
-agent/
-├── config.py   # env vars (model, data dir)
-├── prompt.py   # system prompt
-├── tools.py    # tool schemas + implementations backed by data/*.json
-├── loop.py     # the tool-calling loop
-├── chat.py     # CLI entrypoint
-└── api.py      # FastAPI app
-data/
-├── flights.json
-├── hotels.json
-└── weather.json
-scripts/
-└── generate_traffic.py   # sends ~20 sample queries to the API
-```
 
-The model can call four tools:
+There are two model roles.
+The travel agent answers users, while a separately authorized repair agent can inspect one sanitized DEV incident and propose a bounded patch.
+Native AX monitor alerts, security findings, and repeated generic errors go to a human rather than automatically starting repair.
 
-| Tool | What it does |
-|---|---|
-| `search_flights(origin, destination, date)` | Look up flights between two cities |
-| `search_hotels(city, check_in, check_out)` | Look up hotels for a stay |
-| `get_weather(city, date)` | Get a forecast for a city |
-| `create_itinerary(destination, num_days, notes?)` | Assemble a day-by-day trip plan |
+The privacy boundary runs after the user response is produced but before spans, SQLite records, files, logs, email, or PR text are built.
+It detects and records security signals, but it is not a pre-response content blocker.
 
-## Setup
+## What is implemented
 
-Requires Python 3.11+ and an Anthropic API key.
+| Area | Current implementation | Deliberate boundary |
+|---|---|---|
+| Capture | Real starter-agent turns become OpenInference AGENT, LLM, and TOOL spans with session linkage, then sanitized turns and span packs are committed to SQLite before the integrated response is released. | Chat history remains in process memory, while SQLite is the durable audit and workflow store. |
+| Evaluation | Fixture-grounded price and availability checks run locally, while pinned AX judges cover helpfulness, clarification, tool correctness, and semantic security. | UNKNOWN and missing evidence never become PASS, and two route controls are only scope calibration. |
+| Alerting | Local critical checks create deduplicated incidents and a durable outbox, while native AX monitors feed a local bridge. | Mailpit accepts demo mail at loopback `.test` addresses rather than providing real engineer paging. |
+| Repair | An opt-in repair lane gives one model six fixed tools and sanitized DEV context, while candidate code runs in a no-network Docker sandbox. | The model cannot see held-out cases, the trusted oracle, secrets, a shell, or a GitHub token. |
+| Validation | Unit checks, a base-failing and candidate-passing regression, 27 hotel boundary assertions, and a frozen paired golden gate can block a proposal. | Neither a coverage-only BLOCKED draft nor a green workflow is candidate acceptance. |
+| Publication | An accepted candidate can be pushed to an incident branch and submitted to trusted CI, which may open or refresh a bot-authored draft PR. | Nothing approves, marks ready, merges, deploys, or restarts the agent. |
+| Operations | The workbench shows turns, coverage, findings, incident chronology, delivery, repair stages, and recorded CI state from one selected database. | Missing or stale evidence is displayed as unavailable rather than inferred. |
 
-With [uv](https://docs.astral.sh/uv/) (recommended):
+## What has been exercised
+
+Evidence is separated by authority so a recorded demo is not mistaken for production proof.
+
+| Evidence | Result | What it does not prove |
+|---|---|---|
+| Published implementation baseline, 9 December 2026 | Commit [`6ea63ae`](https://github.com/thawalk/arize-travel-agent-feedback-loop/commit/6ea63aebc2f701e9a06e57d0f549bcb455035886) passed [infrastructure CI](https://github.com/thawalk/arize-travel-agent-feedback-loop/actions/runs/48267568390) after 549 fast tests with one opt-in Mailpit skip and the hosted sandbox step. | This run verifies that implementation baseline, not candidate acceptance. |
+| Native AX alert path, 9 December 2026 | A genuine active V3 tool-monitor trigger created incident I-0006 and one deduplicated Mailpit receipt under [the native monitor policy](docs/native-monitor-alerts.md). | This proves one local demo episode, not external email delivery, hourly alert latency, complete evaluation coverage, or monitor accuracy. |
+| Fresh flight repair rehearsal | The repair agent proposed a real fix and the host gate accepted it, but trusted CI later BLOCKED it because one case was inconclusive. | It was not an accepted PR or an uninterrupted alert-to-approval cycle. |
+| Hotel repair rehearsal | A separate replay of previously captured hotel evidence passed the corrected gate and produced [draft PR 5](https://github.com/thawalk/arize-travel-agent-feedback-loop/pull/5) through [trusted CI](https://github.com/thawalk/arize-travel-agent-feedback-loop/actions/runs/48252520930). | It was cached evidence, not a fresh agent run, customer approval, merge, deployment, or the same cycle as the flight repair. |
+| Negative control | A deliberately bad patch was BLOCKED by the trusted boundary checks. | Rejection of one known bad patch is not exhaustive repair safety. |
+
+The historical screenshot below shows a blocked candidate in the local workbench.
+It is a recorded example rather than the current state of a newly created database.
+
+![Historical local workbench showing blocked candidate validation](docs/images/workbench-blocked.png)
+
+## Five-minute offline quickstart
+
+The project toolchain uses Python 3.12 and [uv](https://docs.astral.sh/uv/).
+The default path below uses a deterministic provider stub, makes no model or AX calls, needs no credentials, and does not start Docker or SMTP.
+`uv sync` may download the locked dependencies when they are not already cached, while the two runtime checks are offline.
 
 ```bash
-uv sync
-```
+uv sync --frozen
+export PYTHON_DOTENV_DISABLED=1
 
-Or with pip:
-
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -e .
-```
-
-Then configure your key:
-
-```bash
-cp .env.example .env
-# edit .env and set ANTHROPIC_API_KEY
-```
-
-Environment variables:
-
-| Variable | Required | Default | Purpose |
-|---|---|---|---|
-| `ANTHROPIC_API_KEY` | yes | — | Anthropic API key |
-| `ANTHROPIC_MODEL` | no | `claude-haiku-4-5` | Model used by the agent |
-
-## Usage
-
-### CLI chat
-
-```bash
-uv run python -m agent.chat
-```
-
-```
-you> Find me a flight from New York to Miami on March 12, 2026.
-agent> I found a few options for you! ...
-```
-
-Type `quit` (or Ctrl-D) to exit. Conversation history is kept for the session.
-
-### API
-
-Start the server:
-
-```bash
-uv run uvicorn agent.api:app
-```
-
-Send a message:
-
-```bash
-curl -s localhost:8000/chat \
-  -H 'Content-Type: application/json' \
-  -d '{"message": "I need a hotel in Paris from June 10 to June 14, 2026."}'
-```
-
-```json
-{"reply": "Here are some hotels in Paris for those dates! ...", "conversation_id": "1f0e..."}
-```
-
-To continue a conversation, pass the returned `conversation_id` back:
-
-```bash
-curl -s localhost:8000/chat \
-  -H 'Content-Type: application/json' \
-  -d '{"message": "Which one is cheapest?", "conversation_id": "1f0e..."}'
-```
-
-Conversations are held in memory and reset when the server restarts. `GET /health` returns `{"status": "ok"}`.
-
-### Traffic generator
-
-With the API server running, send ~20 varied sample queries (including one multi-turn conversation):
-
-```bash
-uv run python scripts/generate_traffic.py
-```
-
-Point it at a different host with an argument or env var:
-
-```bash
-uv run python scripts/generate_traffic.py http://localhost:9000
-# or
-TRAVEL_AGENT_URL=http://localhost:9000 uv run python scripts/generate_traffic.py
-```
-
-## Notes
-
-- Flight, hotel, and weather data are static fixtures — edit the files in `data/` to change what the agent can find.
-- There is no database, auth, or persistence; this is intentionally a minimal service.
-
-## Feedback-loop foundation
-
-This repo is a private fork of `Arize-ai/sample-travel-agent` at `0080b11`.
-The `upstream` remote fetches from Arize and has its push URL disabled, `origin` is the private working repo.
-Everything under `agent/`, `data/` and `scripts/generate_traffic.py` is unchanged from upstream, so the starter's defects can be reproduced before anything is fixed.
-The model comes from `ANTHROPIC_MODEL`, defaulting to `claude-haiku-4-5` (`agent/config.py:8`).
-
-Fast checks, all offline with no keys and no model calls:
-
-```bash
-uv sync
-uv run ruff check . && uv run ruff format --check .
-uv run pytest -q
-uv run python scripts/trace_probe.py
-```
-
-`scripts/trace_probe.py` emits one synthetic agent turn as OpenInference spans (AGENT root with LLM and TOOL children sharing a `session.id`) into an in-memory exporter.
-Its attributes are constants with no user content.
-The tests pin the four tool schemas, the traffic generator inventory (22 conversations, 23 messages) and the default model.
-They disable `load_dotenv` so no `.env` is ever read.
-
-### Live export to Arize AX (opt-in, trace-only)
-
-`--live` sends the same synthetic spans through the official `arize.otel.register`, which reads `ARIZE_SPACE_ID` (the base64 space ID, not its name) and `ARIZE_API_KEY` from the process environment.
-It exports over OTLP/HTTP to `Endpoint.ARIZE` by default (`--transport grpc` keeps the SDK's gRPC option), because gRPC fails behind TLS-intercepting proxies here.
-TLS verification stays on, so the CA bundle the exporter uses must trust the certificate chain it sees.
-The SDK flush only drains its queue and does not report whether Arize accepted the spans, so the probe never claims delivery.
-It prints the new `trace_id` and root `span_id`, then exits 3, meaning "sent, delivery unverified".
-Delivery counts as verified only after reading back that trace with the `ax` CLI and finding exactly 3 spans (AGENT, LLM, TOOL) with `session.id=probe-session-0001`.
-
-| Exit | Meaning |
-|---|---|
-| 0 | offline probe ok |
-| 1 | flush timed out |
-| 2 | `ARIZE_SPACE_ID` or `ARIZE_API_KEY` not set |
-| 3 | sent, delivery unverified until `ax` readback |
-
-Run this in your own terminal (zsh), from the repo root.
-Environment variables do not reach shells or agents that are already running, so the probe and the readback must run in the same terminal.
-`read -s` keeps the key off the screen and out of shell history, and later commands reference only `$ARIZE_API_KEY`, never the value.
-
-```zsh
-read -rs "ARIZE_API_KEY?Arize API key (hidden): "; echo
-read -r "ARIZE_SPACE_ID?Arize space ID: "
-export ARIZE_API_KEY ARIZE_SPACE_ID
-
-uv run python scripts/trace_probe.py --live --project travel-agent-probe; echo "exit=$?"
-# expect exit=3 and a trace_id=... line
-
-# One-time CLI profile (ax-profiles.md:50). It stores the key in ax's own config,
-# so later readbacks work without the env var.
-ax profiles create --api-key "$ARIZE_API_KEY"
-ax profiles validate
-
-ax spans export travel-agent-probe --space "$ARIZE_SPACE_ID" --trace-id <trace_id> --stdout
-```
-
-`ax profiles create --auth-method oauth` followed by `ax auth login` is the keyless option for the CLI alone, but the SDK export still needs `ARIZE_API_KEY`.
-The readback prints only the synthetic spans, so its span count, kinds and session id are safe to share.
-Never paste the key itself anywhere.
-
-This is a trace-shape probe only and does not show that the AX features the plan depends on work.
-Logging eval scores uses `ArizeClient(...).spans.update_evaluations(space_id=..., project_name=..., dataframe=...)` with `eval.<name>.label`, `eval.<name>.score`, `eval.<name>.explanation` and `context.span_id` columns (Arize online evals docs, archived at `archive/05_platform_docs/ax_online_evals.md:143-163`), which is not built yet.
-Real agent traffic is not instrumented yet, because spans must be scrubbed of PII before they reach any observability tool.
-
-## Offline safety primitives
-
-`feedback_loop/` holds the zero-key building blocks for the first critical slice.
-They need no API key, make no model calls and touch no cloud service.
-Importing the package sets `PYTHON_DOTENV_DISABLED=1`, so `agent/config.py` never reads a `.env`.
-The runtime is Python 3.12 (`.python-version`) with Presidio 2.2.366, spaCy 3.8.18 and `en_core_web_lg` 3.8.0 pinned by URL and hash in `uv.lock`.
-
-### Independent oracle
-
-`feedback_loop/oracle.py` reads `data/*.json` itself and never imports any `agent` code, so the trusted grader cannot pick up candidate code.
-Hotels are valid for the whole stay when the last night (`check_out - 1 day`) is on or before `available_to` (plan D6 convention).
-Flights match origin and destination in that direction, with no date argument because the fixtures have none.
-Invalid input raises `ValueError`, and no inventory is an honest empty list.
-`evals/v1_cases.json` holds the 13 D6 cases (14 turns, 7 dev and 6 held-out), with generator turns verbatim from `scripts/generate_traffic.py`.
-
-```bash
 uv run python -m feedback_loop.oracle
+uv run python scripts/agent_trace_repro.py
 ```
 
-It prints fixture SHA-256 hashes, checks all 13 cases against their expected truth, and then checks the two recorded `tool_reproducer` cases.
-Those are frozen in `evals/v1_tool_reproducers.json` with the upstream commit and source hashes: for G16 the base `search_hotels` also returned Le Marais Boutique, and for G10 the base `search_flights` returned the reverse-direction NH 105.
-They are direct tool calls, not agent failures, and tests use only the records, so a correct repair of the tools breaks nothing.
-`uv run python scripts/tool_repro.py` calls the current tools on the same requests and reports whether they still match the recorded baseline, as a diagnostic rather than a test.
+The oracle command verifies the 13-case fixture contract and the two recorded starter-tool defects.
+The tracing command runs the real starter API and tool loop behind an `httpx` mock transport, compares traced and untraced behavior, checks the privacy canaries, and writes a new timestamped sanitized artifact under `var/agent-trace/`.
+Log lines may mention `api.anthropic.com`, but the mock transport does not open a network connection.
 
-### Privacy boundary
+Expected completion signals are `inventory: 13 cases, 0 mismatches` from the oracle and exit code `0` from the tracing gate.
 
-`feedback_loop/privacy.py` implements the D7 policy.
-`process_turn(turn)` returns `SafeTurn(status, payload, flags)`, and `sanitise_payload(payload)` covers any other outbound payload, such as an email, raising `PrivacyError` on failure.
-Anything bound for spans, SQLite, logs, files, email or PR bodies must go through one of them first.
+### Open an empty local workbench
 
-- Masked classes are replaced with `<ENTITY_TYPE>`, and text is never paraphrased or dropped.
-- Tool fields at the exact tool shape (a dict, or a list of dicts) are kept only when they validate for their tool and field role against fixture values, with no global allow-list.
-- That exemption only waives NER (`PERSON`) hits. A value detected elsewhere in the turn, and payment, phone and credential patterns, still mask a typed field, so a user's birth date copied into `check_in` becomes `<DATE_OF_BIRTH>` and that evidence turns `unknown`.
-- Nested maps inside a tool result get no exemption, and a dictionary key outside the known schema must be identifier-shaped and PII-free, or the whole payload fails closed.
-- Anthropic (`sk-ant-`) and Arize (`ak-`) key shapes are masked as `CREDENTIAL` and flag the reply.
-- A value detected anywhere in the turn's free text is masked everywhere else in that turn, which catches a user's name echoed where NER misses it.
-- Leakage flags (reply PII, canary, 30-character system-prompt run, confidential markers) are computed on the raw reply before masking, and only booleans and counts are returned.
-- An engine start-up error, an analyzer error or a payload over 2 s returns `sanitiser_error` with no payload and no flags.
-The budget is checked before each analyzer call and after the last one, so a late result is rejected, but an in-flight call is not killed.
-- Presidio's built-in email recognizer is replaced by a local regex, because it fetches the Public Suffix List over the network and rejects `.test` domains.
+Use a new database rather than any recorded rehearsal database.
+The first command refuses to overwrite an existing demo database.
 
 ```bash
-uv run python -m feedback_loop.privacy   # synthetic demo, prints sanitised output only
+README_DEMO_DB=var/readme-demo.sqlite3
+if [ -e "$README_DEMO_DB" ]; then
+  echo "$README_DEMO_DB already exists, choose a new path" >&2
+else
+  uv run python scripts/critical_loop.py status \
+    --db "$README_DEMO_DB" > /tmp/readme-demo-status.json
+  uv run python scripts/workbench_preview.py \
+    --db "$README_DEMO_DB" \
+    --source control \
+    --fixture-progress \
+    --port 8791
+fi
 ```
 
-Calibration lives in `tests/test_privacy.py`: 40 synthetic canaries across 13 masked classes, spread over input, output, history and exception locations, plus 30 labelled travel facts in replies, user text and typed tool fields.
-All 40 canaries are masked by their labelled class and all 30 facts are kept.
-This is a bounded policy proven on those known canaries, not a guarantee that every PII form is caught.
-Known limit: a name that spaCy does not tag and that never appears in a detectable form in the turn stays unmasked.
-The default `pytest` run blocks every Python-level network connect, so a dependency that fetches data at runtime fails loudly.
-This is a fetch guard, not an OS egress sandbox, and DNS lookups are not blocked.
+Open `http://127.0.0.1:8791/ops/`.
+The summary should show an empty selected database, and the fixture progress panel is explicitly labeled as fixture data.
+The workbench is read-only unless `--sync-ci` is supplied with a recorded CI bundle.
 
-### Mailpit transport
+## Live demo lanes are explicit and opt-in
 
-`feedback_loop/notify.py` sends to the local Mailpit inbox only: a loopback host, the fixed sender `feedback-loop@example.test` and the fixed recipient `engineering-product@example.test`.
-It sanitises subject and body itself under the same 2 s budget, and opens no SMTP connection if that fails.
-The Message-ID must be `<smoke-<12 hex>@feedback-loop.example.test>` or `<I-0001.r1@feedback-loop.example.test>` style, checked before sanitising or connecting, so a retry of one revision keeps its ID.
-It reports `accepted` on SMTP 250 and never `delivered`, and turns any SMTP failure into a non-zero exit with a content-free error.
-The image is pinned by digest in `ops/mailpit.lock`.
+None of these commands belongs in the offline quickstart.
+Live agent, extractor, AX, and repair modes can spend money or write remote state.
+
+The original starter interfaces remain available as `uv run python -m agent.chat` and `uv run uvicorn agent.api:app`.
+For direct starter use, provide `ANTHROPIC_API_KEY` to that one process from your terminal or secret manager and keep `PYTHON_DOTENV_DISABLED=1`.
+Do not create a `.env` file for this project.
+
+The integrated macOS demo reads project-scoped credentials from the system Keychain, keeps them in memory, and never accepts secret values in argv.
+A bounded live server and evaluator session uses a fresh database:
 
 ```bash
-docker run -d --name feedback-loop-mailpit -p 127.0.0.1:1025:1025 -p 127.0.0.1:8025:8025 \
-  axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d
-uv run python -m feedback_loop.notify smoke      # then open http://127.0.0.1:8025
-FEEDBACK_LOOP_MAILPIT=1 uv run pytest tests/test_notify.py   # opt-in live test
-docker rm -f feedback-loop-mailpit               # cleanup, this container only
+PYTHON_DOTENV_DISABLED=1 uv run python scripts/critical_loop.py serve \
+  --db var/live-demo.sqlite3 \
+  --provider anthropic \
+  --workbench development \
+  --port 8765
 ```
-
-The default `pytest` run uses a fake SMTP server and needs no Docker. Only tests marked `mailpit` may connect, and only to loopback.
-
-### Wheel
-
-The wheel ships the canonical `data/` and `evals/` beside the packages, so the oracle and agent find them when installed outside a checkout.
-`evals/` holds held-out labels, so the wheel is for the trusted host only and is never installed into a candidate container, which mounts only the allowed files (plan D5).
-
-## Real-agent turn tracing
-
-`feedback_loop/tracing.py` traces the starter's own `/chat` app without editing `agent/`.
-`instrument(tracer_provider, provider_label=...)` wraps `agent.api.app`, `agent.loop.client.messages.create` and `agent.loop.execute_tool` in memory and returns the traced ASGI app.
-Each user turn is one trace: an `agent.turn` AGENT root with `llm.messages.create` LLM and tool-named TOOL children, and `session.id` set to the conversation ID so turns of one conversation share a session.
-LLM spans record the requested and resolved model, token counts and stop reason.
-No span exists while a turn runs: raw content stays in RAM, a plain copy goes through `privacy.process_turn` when the turn ends, and spans are then built with the recorded timings from the sanitised payload only.
-A sanitiser error exports metadata only, with `feedback_loop.privacy.status=sanitiser_error`.
-Exceptions carry their class and sanitised message, never a raw traceback, and uvicorn's raw traceback log is replaced by one line of IDs and counts.
-Span names are fixed or one of the four known tool names, otherwise `tool.unknown`.
-`X-Traffic-Class` (plan D2) is honoured only from loopback, an unknown value gets HTTP 400, and an absent header means `live`.
-Importing `feedback_loop` disables `.env` loading and strips launcher `ANTHROPIC_*` overrides (except `ANTHROPIC_MODEL`) before any agent module builds its client.
 
 ```bash
-uv run python scripts/agent_trace_repro.py                  # stub provider, offline gate, exit 0/1
-uv run python scripts/agent_trace_repro.py --export-probe   # gate, then export to travel-agent-probe and read back by ID
-uv run python scripts/agent_trace_repro.py --provider anthropic --export-probe   # Stage B, paid
+PYTHON_DOTENV_DISABLED=1 uv run python scripts/critical_loop.py worker \
+  --db var/live-demo.sqlite3 \
+  --extractor opus \
+  --seconds 300
 ```
 
-The default run uses a deterministic stub provider behind the real Anthropic SDK client (httpx `MockTransport`, so httpx still logs `api.anthropic.com` URLs that never leave the process).
-It runs the generator's two-turn conversation untraced and traced and compares provider request bodies, replies and statuses, then a `synthetic_privacy` conversation with known canaries in the user message, tool arguments, a tool exception, an invented tool name, the reply and a provider error that reaches the 500 path.
-The gate requires zero canary hits in span names, attribute keys and values, the sanitised `var/agent-trace/<run>.jsonl` artifact and captured logs, all expected travel facts kept, and the expected trace structure and sessions.
-`--export-probe` exports only the gated `synthetic_privacy` stub traces, labelled `feedback_loop.provider=stub`, and passes only when the AX by-ID readback returns the same span names and session with no canary.
-Keys come only from the Keychain items `feedback-loop-arize` and `feedback-loop-anthropic` (account `travel-agent-feedback-loop`), only in those modes, and are never printed or passed in argv.
+The worker command starts local evaluation and delivery lanes.
+It expects a separately managed loopback Mailpit service for demo mail, and SMTP acceptance still means accepted rather than delivered.
 
-## V1 grounding evaluation (experimental)
-
-The grader in `feedback_loop/grounding.py` is experimental.
-A captured 42-turn baseline has been graded experimentally, but no agreement with human labels has been measured.
-Known residual false-PASS paths (price-to-entity association, date sinks, omitted routes) are pending human review.
-
-Capture agent replies once, then grade them as often as the rubric changes, with no new agent calls:
+Remote trace export is a separate consent step:
 
 ```bash
-uv run python scripts/v1_baseline.py plan
-uv run python scripts/v1_baseline.py run --run-label cap-stub --repeats 1                 # offline stub capture
-uv run python scripts/v1_baseline.py grade --from-run cap-stub --run-label g-stub-1       # stub extractor
-uv run python scripts/v1_baseline.py summary --run-label g-stub-1
-uv run python scripts/v1_baseline.py log-ax --run-label g-stub-1 --dry-run
+PYTHON_DOTENV_DISABLED=1 uv run python scripts/agent_trace_repro.py --export-probe
 ```
 
-- `capture.json` seals the agent, model, runtime, case, data and producer provenance, and it never changes. A resume with a different config is refused, and completed (case, repeat) pairs are never rerun.
-- `grade.json` links the capture label, its hash, its config and file checksums, plus the judge contract and the AX eval name `price_availability_v1_<12 hex of the judge hash>`. After a rubric or extractor change, grade into a new `--run-label`. The old capture and grade files stay byte-identical.
-- A missing, tampered or legacy capture (no `capture.json`) is refused.
-- `capture.json` (schema `capture.v2`) is paired with `spans.jsonl`: one line per recorded trace, holding the spans tracing emitted from the sanitised payload. `run --export` always replays these from disk, never from process memory. So a resumed or fresh-process export covers every recorded trace without new agent calls.
-- `run --export` exits 0 only when every recorded trace is privacy-ok, has non-empty root and tool input/output, and reads back from AX by trace ID with the same span IDs, parents and values. Verified traces are not resent. A `capture.v1` run can be graded but not exported.
-- `--provider anthropic`, `--extractor opus`, `--export` and `log-ax` without `--dry-run` are opt-in paid or remote steps that require project credentials and approval.
+That command exports only gated synthetic stub traces and then verifies them by trace ID.
+A real Anthropic trace run additionally requires `--provider anthropic` and is paid.
 
-## Incident repair workbench (local prototype)
+Repair is intentionally absent from the commands above.
+`critical_loop.py worker --help` documents `--repair-lane` as paid repair consent and `--repair-publish` as additional consent to push an accepted branch and dispatch trusted CI.
+Use those flags only with a fresh database, a clean checkout at current main, an authenticated GitHub session, and an operator watching the run.
 
-`scripts/critical_loop.py` persists turns and runs evaluation and alert workers.
-`scripts/investigate.py` continues an incident through an isolated repair attempt and independent checks.
-`scripts/workbench_preview.py` exposes an operational view, including actual progress and blocked validation reasons.
-To reconcile an existing incident with GitHub, use a writable working database and the recorded CI bundle:
+TLS verification stays enabled in every remote lane.
+For a corporate proxy, point `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` at the trusted corporate root CA instead of disabling verification.
 
-```sh
-.venv/bin/python scripts/workbench_preview.py --db PATH --source development --ci-result BUNDLE --sync-ci
+## Evaluation and alert policy
+
+| Signal | Trigger | Route |
+|---|---|---|
+| Price or availability grounding | One definite local FAIL on a live turn | Incident, durable email, and repair eligibility only when the incident has supported DEV tool evidence |
+| Security | Definite local or native semantic FAIL | Human-only incident with no repair job |
+| Generic application error | Second and each later fallback reply in the same stored session history | Human-only incident |
+| Clarification, tool correctness, helpfulness | Native AX pass rate below 95% over a moving 24-hour window | Human investigation through the AX monitor bridge |
+
+The native rates include only decisively scored PASS or FAIL results on live root turns.
+UNKNOWN and missing judgments are excluded, so a 95% rate is not a claim of 95% coverage across all requests.
+The AX schedules are hourly and the local bridge polls every 30 seconds.
+Those intervals do not establish a 30-second alert SLA, an hourly alert SLA, or complete monitoring coverage.
+
+The active tool-correctness V3 judge adds a versioned public route reference derived from the flight fixtures.
+One genuine wrong-direction example and one matching-route example calibrated its intended scope.
+Other judge families retain their pinned V2 contracts.
+
+### Candidate acceptance contract
+
+A candidate can reach `ACCEPT` only when all of these checks are conclusive:
+
+1. The patch touches only `agent/tools.py`, `agent/prompt.py`, and the incident's regression test.
+2. Unit tests pass, the regression fails on the base and passes on the candidate, and all 27 hotel boundary assertions pass.
+3. The frozen inventory runs 13 cases three times, for 39 conversations and 42 user turns.
+4. The target DEV case reaches 3 of 3 passes.
+5. No case loses a pass, gains a refusal, becomes UNKNOWN, or has incomplete coverage.
+6. Candidate code and tests run without network, secrets, repository metadata, the oracle, or held-out labels.
+
+A local `ACCEPT` permits publication to trusted CI.
+Trusted CI `ACCEPT` permits a draft PR.
+Only human review can permit merge, and this system has no deploy action.
+
+## Trust boundaries
+
+- The privacy layer masks supported PII and credential patterns before persistence or export and fails closed on sanitizer errors.
+- The privacy calibration covers known synthetic canaries, not every possible PII form.
+- Security detection records a post-turn failure and routes it to a human, but it does not rewrite or block the reply already returned to the user.
+- The raw starter keeps multi-turn chat context in memory until process restart.
+- SQLite stores sanitized workflow and audit state across restarts.
+- The repair model sees sanitized DEV evidence and fixed tools only.
+- Held-out requests, labels, expected answers, and the trusted oracle stay outside repair context and PR bodies.
+- Candidate execution is isolated in a read-only, non-root, no-network Docker sandbox with bounded CPU, memory, process count, and time.
+- Mailpit binds to loopback with `.test` addresses and is a demo inbox rather than production paging.
+- The publisher can create or refresh a draft PR, but it cannot approve, mark ready, merge, deploy, or force-push.
+
+## Model decision
+
+A cheaper model was tested rather than assumed to be equivalent.
+On a frozen older candidate snapshot, Haiku 5.5 with thinking disabled was cheaper and faster than Haiku 4.5, but it failed 3 of 78 predefined non-regression cells across 42 turns per model.
+The default therefore remains Haiku 4.5.
+The AX comparison reused captures and covered only the 21 paired DEV examples per model, while the full protected comparison stayed local.
+
+## Production path and current limits
+
+The production design is a proposal, not a deployment or load test.
+At the discovery target of about 100,000 requests per day, the local components map naturally to separate GCP chat and staff services, Cloud SQL for durable state, Pub/Sub with dead-letter queues for asynchronous work, Secret Manager, isolated Cloud Run repair jobs, and protected GitHub-hosted grading.
+AX remains the hosted trace and native-evaluation plane and receives sanitized spans only.
+
+The next production gates are concrete:
+
+- Measure active human minutes for a manual fix and for review of a loop-generated PR.
+- Measure evaluation coverage separately from pass rate and alert when coverage degrades.
+- Validate judges against more human labels than the two route scope controls.
+- Replace Mailpit with an owned paging or ticket destination and measure delivery health.
+- Persist raw conversation history behind an explicit retention and access policy if chat is scaled beyond one process.
+- Fix the prototype trace-export cursor that can miss a later commit sharing the same millisecond with a lower UUID.
+- Load test the proposed GCP topology and confirm peak traffic, provider quotas, costs, latency, rollback, and service-level objectives.
+
+## Repository map and provenance
+
+```text
+agent/                         Arize starter agent and four fixture-backed tools
+data/                          Static flight, hotel, and weather fixtures
+evals/                         Frozen cases, grader contract, and native judge references
+feedback_loop/                 Privacy, tracing, storage, evaluation, alert, repair, and workbench code
+scripts/                       Offline probes and explicit operational entrypoints
+harness/toolbox/               Reviewed no-network candidate sandbox
+.github/workflows/             Infrastructure checks and trusted candidate grading
+docs/native-monitor-alerts.md  Active AX monitor and bridge operating contract
 ```
 
-Each page refresh reads the PR and CI status from GitHub and saves an observation against the same incident.
-The original repair verdict remains in history.
-This mode does not create or change PRs, run workflows, or call the agent.
-A changed PR head or failed refresh is shown as unverified or stale instead of retaining an old success.
-A CI BLOCKED verdict bound to the same run, candidate and patch is shown as blocked, never as passed.
-Without `--sync-ci`, the database is read-only and shows saved records.
-
-Candidate acceptance remains blocked without an accepted frozen grader and complete paired baseline coverage.
-Local checks do not establish a GitHub Actions run or an accepted repair PR.
-The hotel last-night convention is a project default, not a confirmed customer ruling.
-
-![Local workbench showing blocked candidate validation](docs/images/workbench-blocked.png)
-
-## Native AX monitor alerts
-
-The active rate-alert path uses AX native judge labels directly, with local price and security checks kept separate.
-It does not depend on custom-label uploads or the legacy combined-fact ledger.
-See [native monitor alert setup](docs/native-monitor-alerts.md) for the poller, delivery-only worker and workbench status commands.
+This repository is a private fork of `Arize-ai/sample-travel-agent` at `0080b11`.
+The infrastructure baseline keeps `agent/`, `data/`, and `scripts/generate_traffic.py` unchanged from that starter so defects are reproduced before a repair is proposed.
+Repair proposals live on separate incident branches and are not part of main until a human chooses to merge them.
