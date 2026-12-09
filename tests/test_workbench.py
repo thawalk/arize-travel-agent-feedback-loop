@@ -228,8 +228,8 @@ def test_recorded_ci_run_receipt_and_pr_are_shown_only_when_persisted(db):
     assert "host_grade" not in json.dumps(state)
 
 
-# Runs the real app.js in Node with a minimal DOM stub, then renders the CI run cell.
-CI_CELL_JS = r"""
+# Runs the actual frontend renderer against a minimal DOM.
+APP_DOM_JS = r"""
 const fs = require("fs"), vm = require("vm");
 class Node {
   constructor() { this.kids = []; }
@@ -243,6 +243,11 @@ class Node {
 const ctx = vm.createContext({ Node, navigator: {}, fetch: () => new Promise(() => {}),
   document: { createElement: () => new Node(), getElementById: () => new Node() } });
 vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), ctx);
+"""
+
+CI_CELL_JS = (
+    APP_DOM_JS
+    + r"""
 const cell = (list) => vm.runInContext(`ciRuns(${JSON.stringify(list)})`, ctx).textContent;
 const ci = (overrides) => Object.assign({ ci_status: "accepted", verdict: "ACCEPT", stale: false,
   pr_state: "open", review_state: "review_pending", is_draft: true, target_case: "G16",
@@ -260,6 +265,32 @@ console.log(JSON.stringify([cell([]), cell([{ ci_verdict_sha256: null }]),
   status({ ci_status: "blocked", verdict: "BLOCKED" }),
   status({ stale: true }), status({ ci_status: "read_failed", verdict: "ACCEPT" })]));
 """
+)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_incident_timeline_hides_generic_detection_only():
+    js = (
+        APP_DOM_JS
+        + r"""
+const timelineText = (timeline) => ctx.incidentTimeline({timeline}).textContent;
+const detection = {kind: "detected", title: "Problem detected"};
+const evaluation = {kind: "evaluation", title: "Answer evaluated", turn_id: "turn-1"};
+const alert = {kind: "alert", title: "Alert accepted by mail server"};
+console.log(JSON.stringify([timelineText([detection, evaluation, alert]),
+  timelineText([detection]), timelineText([alert])]));
+"""
+    )
+    app_js = store.ROOT / "feedback_loop" / "web" / "app.js"
+    out = subprocess.run(
+        ["node", "-e", js, str(app_js)], capture_output=True, text=True, check=True
+    )
+    mixed, only_detection, only_alert = json.loads(out.stdout)
+    assert "Problem detected" not in mixed
+    assert "Answer evaluated" in mixed and "Inspect this request" in mixed
+    assert "Alert accepted by mail server" in mixed
+    assert "Alert accepted by mail server" in only_alert
+    assert "No timeline events to display" in only_detection
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")

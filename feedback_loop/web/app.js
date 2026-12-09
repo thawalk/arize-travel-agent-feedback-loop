@@ -332,9 +332,10 @@ function jumpToRequest(turnId) {
 }
 
 function incidentTimeline(incident) {
-  const events = incident.timeline;
-  if (!Array.isArray(events) || !events.length) return el("div", { class: "incident-story" },
-    el("h4", {}, "Incident timeline"), na("No dated timeline evidence recorded in this database."));
+  const events = Array.isArray(incident.timeline)
+    ? incident.timeline.filter((event) => event.kind !== "detected") : [];
+  if (!events.length) return el("div", { class: "incident-story" },
+    el("h4", {}, "Incident timeline"), na("No timeline events to display."));
   return el("div", { class: "incident-story" }, el("h4", {}, "Incident timeline"),
     el("p", { class: "muted" }, "Recorded events in time order. A later observation does not rewrite an earlier result."),
     el("ol", { class: "incident-events" }, events.map((event) => {
