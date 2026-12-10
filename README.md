@@ -22,7 +22,7 @@ The discovery priorities shape the implementation:
 - Wrong destinations, tool issues, and unhelpful answers should be monitored over a rolling 24-hour window.
 - A second generic failure in one session should alert the team.
 - PII must be removed before data reaches an observability system.
-- A repair may become a draft PR only after software checks and a frozen golden-set gate.
+- A draft PR must show the code checks and the verdict from the frozen evaluation suite.
 - A human must review the PR before merge or deployment.
 - A cheaper model is useful only if it passes the same quality contract.
 
@@ -46,10 +46,12 @@ flowchart LR
 
     I -->|Eligible DEV incident and explicit opt-in| R[Bounded repair agent]
     R --> S[No-network candidate sandbox]
-    S --> G[Unit and frozen golden gate]
-    G -->|BLOCKED| H
+    S --> G[Local checks and trusted CI]
     G -->|ACCEPT| PR[Draft repair PR]
+    G -->|Eligible inconclusive CI result| Report[Draft for investigation]
+    G -->|Other blockers| H
     PR --> H
+    Report --> H
 ```
 
 There are two model roles.
@@ -67,21 +69,34 @@ It detects and records security signals, but it is not a pre-response content bl
 | Evaluation | Fixture-grounded price and availability checks run locally, while pinned AX judges cover helpfulness, clarification, tool correctness, and semantic security. | UNKNOWN and missing evidence never become PASS, and two route controls are only scope calibration. |
 | Alerting | Local critical checks create deduplicated incidents and a durable outbox, while native AX monitors feed a local bridge. | Mailpit accepts demo mail at loopback `.test` addresses rather than providing real engineer paging. |
 | Repair | An opt-in repair lane gives one model six fixed tools and sanitized DEV context, while candidate code runs in a no-network Docker sandbox. | The model cannot see held-out cases, the trusted oracle, secrets, a shell, or a GitHub token. |
-| Validation | Unit checks, a base-failing and candidate-passing regression, 27 hotel boundary assertions, and a frozen paired golden gate can block a proposal. | Neither a coverage-only BLOCKED draft nor a green workflow is candidate acceptance. |
-| Publication | An accepted candidate can be pushed to an incident branch and submitted to trusted CI, which may open or refresh a bot-authored draft PR. | Nothing approves, marks ready, merges, deploys, or restarts the agent. |
+| Validation | Unit checks, a base-failing and candidate-passing regression, 27 hotel boundary assertions, and a frozen paired golden gate can block a proposal. | The grader records the repair verdict separately from the workflow status. |
+| Publication | The publisher sends eligible candidates to trusted CI, which can open a repair draft or an [investigation draft](#candidate-acceptance-contract). | Nothing approves, marks ready, merges, deploys, or restarts the agent. |
 | Operations | The workbench shows turns, coverage, findings, incident chronology, delivery, repair stages, and recorded CI state from one selected database. | Missing or stale evidence is displayed as unavailable rather than inferred. |
 
 ## What has been exercised
 
-Evidence is separated by authority so a recorded demo is not mistaken for production proof.
+**Paris hotel repair · [Draft PR #7](https://github.com/thawalk/arize-travel-agent-feedback-loop/pull/7) · [GitHub Actions](https://github.com/thawalk/arize-travel-agent-feedback-loop/actions/runs/48331248172)**
+
+Two Paris hotel searches for April 3–7, 2026 returned Le Marais Boutique even though it was unavailable for the last night.
+The system grouped both occurrences under **I-0011**, sent two alerts and ran one repair attempt.
+The bot opened the draft **49 minutes 37 seconds** after the first request.
+That includes model and CI waits, so hands-on time savings remain unmeasured.
+
+The patched agent generated 36 fresh answers locally and another 36 in GitHub Actions.
+Both runs compared the answers with the same frozen baseline.
+The Paris case (G16) improved from 0/3 to 3/3, and overall passes rose from 15/36 to 27/36.
+Nine answers still failed on cases that already had failures.
+No case lost a pass.
+
+**Other recorded runs**
 
 | Evidence | Result | What it does not prove |
 |---|---|---|
 | Published implementation baseline, 9 December 2026 | Commit [`6ea63ae`](https://github.com/thawalk/arize-travel-agent-feedback-loop/commit/6ea63aebc2f701e9a06e57d0f549bcb455035886) passed [infrastructure CI](https://github.com/thawalk/arize-travel-agent-feedback-loop/actions/runs/48267568390) after 549 fast tests with one opt-in Mailpit skip and the hosted sandbox step. | This run verifies that implementation baseline, not candidate acceptance. |
 | Native AX alert path, 9 December 2026 | A genuine active V3 tool-monitor trigger created incident I-0006 and one deduplicated Mailpit receipt under [the native monitor policy](docs/native-monitor-alerts.md). | This proves one local demo episode, not external email delivery, hourly alert latency, complete evaluation coverage, or monitor accuracy. |
 | Fresh flight repair rehearsal | The repair agent proposed a real fix and the host gate accepted it, but trusted CI later BLOCKED it because one case was inconclusive. | It was not an accepted PR or an uninterrupted alert-to-approval cycle. |
-| Hotel repair rehearsal | A separate replay of previously captured hotel evidence passed the corrected gate and produced [draft PR 5](https://github.com/thawalk/arize-travel-agent-feedback-loop/pull/5) through [trusted CI](https://github.com/thawalk/arize-travel-agent-feedback-loop/actions/runs/48252520930). | It was cached evidence, not a fresh agent run, customer approval, merge, deployment, or the same cycle as the flight repair. |
-| Negative control | A deliberately bad patch was BLOCKED by the trusted boundary checks. | Rejection of one known bad patch is not exhaustive repair safety. |
+| Earlier hotel regrade | After a grader correction, CI regraded saved answers and produced [draft PR #5](https://github.com/thawalk/arize-travel-agent-feedback-loop/pull/5) through [trusted CI](https://github.com/thawalk/arize-travel-agent-feedback-loop/actions/runs/48252520930). | It was cached evidence, not a fresh agent run, customer approval, merge, deployment, or the same cycle as the flight repair. |
+| Negative control in local Docker | A patch that wrongly required availability on checkout day passed unit and regression tests but failed 14 of 27 independent date checks. | The grader stopped before any model calls, so this separate run tested only the code checks. |
 
 The historical screenshot below shows a blocked candidate in the local workbench.
 It is a recorded example rather than the current state of a newly created database.
@@ -192,8 +207,11 @@ UNKNOWN and missing judgments are excluded, so a 95% rate is not a claim of 95% 
 The AX schedules are hourly and the local bridge polls every 30 seconds.
 Those intervals do not establish a 30-second alert SLA, an hourly alert SLA, or complete monitoring coverage.
 
-The active tool-correctness V3 judge adds a versioned public route reference derived from the flight fixtures.
-One genuine wrong-direction example and one matching-route example calibrated its intended scope.
+[Local code](feedback_loop/grounding.py) already compares a recommended flight’s origin and destination with the requested route.
+The AX judge could miss a reversed flight when a tool result included the flight number but omitted its route.
+We added the origin and destination for [28 flight numbers](evals/native/tool_correctness_ctx_v3_dev.txt) to the V3 prompt so AX could check the tool result independently.
+We checked the judge on one reversed flight and one matching flight, then verified that a real AX alert reached Mailpit through the bridge.
+A local route mismatch alone does not make an incident eligible for automatic repair.
 Other judge families retain their pinned V2 contracts.
 
 ### Candidate acceptance contract
@@ -208,9 +226,21 @@ A candidate can reach `ACCEPT` only when all of these checks are conclusive:
 5. No case loses a pass, gains a refusal, becomes UNKNOWN, or has incomplete coverage.
 6. Candidate code and tests run without network, secrets, repository metadata, the oracle, or held-out labels.
 
-A local `ACCEPT` permits publication to trusted CI.
-Trusted CI `ACCEPT` permits a draft PR.
-Only human review can permit merge, and this system has no deploy action.
+**Fresh runs and regrades.**
+In a fresh run, the agent generates new answers locally and again in CI, as it did for PR #7.
+To test a grader change against the same replies, CI can [regrade saved answers](scripts/evidence_replay.py) from a trusted run, as it did for PR #5.
+CI verifies the patch, inputs and recorded evidence match, reruns the code checks and grades the saved replies with zero model calls.
+Mismatched or incomplete evidence blocks the regrade.
+
+**When a draft opens.**
+A local `ACCEPT` lets the publisher submit the patch to trusted CI.
+A fresh local run blocked solely by an [eligible inconclusive finding](feedback_loop/candidate_grade.py) can also go to CI for a fresh attempt if every turn ran, the target passed 3/3 and all other checks passed.
+Missing turns, runner errors or a known regression block that retry.
+
+A trusted CI `ACCEPT` opens or refreshes a repair draft.
+If inconclusive coverage is the only CI blocker and every other check passes, a [separate workflow](scripts/report_repair_proposal.py) can open an **Inconclusive** draft for investigation.
+The verdict stays `BLOCKED`.
+Engineering review is required before merge, and the system has no deploy action.
 
 ## Trust boundaries
 
